@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SH Tools — Silent Hill PS1 browser tools</title>
+<style>
+:root{
+  --bg:#0b0d10; --bg2:#11151b; --panel:#161c24; --panel2:#1c242e;
+  --fg:#d8dee6; --fg-dim:#8b96a3; --acc:#c9a86a; --acc2:#7ea8c9;
+  --line:#242c37; --ok:#6fbf8a; --warn:#d8a05a; --bad:#d86a6a;
+  --mono:'SFMono-Regular',ui-monospace,'Cascadia Mono',Consolas,Menlo,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:
+    radial-gradient(1200px 600px at 70% -10%, rgba(201,168,106,.06), transparent 60%),
+    radial-gradient(900px 500px at 10% 110%, rgba(126,168,201,.05), transparent 60%),
+    var(--bg);
+  color:var(--fg);
+  font:16px/1.6 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+  min-height:100%;
+}
+.wrap{max-width:1060px;margin:0 auto;padding:48px 24px 80px}
+header{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:8px}
+h1{font-size:34px;letter-spacing:.5px;font-weight:700}
+h1 .rust{color:var(--acc)}
+.tagline{color:var(--fg-dim);font-size:15px}
+.rule{height:1px;background:linear-gradient(90deg,var(--acc),transparent 70%);margin:22px 0 34px;opacity:.5}
+.tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:22px}
+a.card{
+  display:block;background:linear-gradient(180deg,var(--panel),var(--bg2));
+  border:1px solid var(--line);border-radius:12px;padding:24px 24px 20px;
+  text-decoration:none;color:var(--fg);transition:border-color .15s,transform .15s;
+  position:relative;overflow:hidden;
+}
+a.card:hover{border-color:var(--acc);transform:translateY(-2px)}
+a.card h2{font-size:20px;margin-bottom:6px;color:#fff}
+a.card h2 .badge{
+  font:600 11px/1 var(--mono);vertical-align:2px;margin-left:8px;padding:3px 7px;border-radius:20px;
+  background:rgba(111,191,138,.12);color:var(--ok);border:1px solid rgba(111,191,138,.35);letter-spacing:.5px;
+}
+a.card p{color:var(--fg-dim);font-size:14px;line-height:1.55}
+a.card .open{
+  display:inline-block;margin-top:14px;color:var(--acc);font-size:14px;font-weight:600;letter-spacing:.3px;
+}
+a.card .open::after{content:' \2192';transition:margin .15s}
+a.card:hover .open::after{margin-left:4px}
+.feat{margin-top:12px;display:flex;flex-wrap:wrap;gap:6px}
+.feat span{
+  font:500 11px/1.5 var(--mono);color:var(--fg-dim);
+  background:var(--panel2);border:1px solid var(--line);padding:2px 8px;border-radius:6px;
+}
+section.about{margin-top:56px}
+section.about h3{font-size:15px;letter-spacing:2px;text-transform:uppercase;color:var(--fg-dim);margin-bottom:14px}
+section.about p{color:var(--fg-dim);font-size:14px;max-width:760px}
+section.about a{color:var(--acc2);text-decoration:none}
+section.about a:hover{text-decoration:underline}
+footer{margin-top:64px;padding-top:18px;border-top:1px solid var(--line);color:var(--fg-dim);font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+footer code{font-family:var(--mono);color:var(--acc)}
+.fog{position:fixed;inset:0;pointer-events:none;opacity:.35;
+  background:radial-gradient(600px 300px at 50% 120%, rgba(140,150,160,.08), transparent 70%);}
+</style>
+</head>
+<body>
+<div class="fog"></div>
+<div class="wrap">
+  <header>
+    <h1>SH <span class="rust">TOOLS</span></h1>
+    <span class="tagline">browser tools for Silent&nbsp;Hill (PS1) research &amp; modding</span>
+  </header>
+  <div class="rule"></div>
+
+  <div class="tools">
+    <a class="card" href="kdt-player/">
+      <h2>KDT Player <span class="badge">NEW</span></h2>
+      <p>Sequenced-music player &amp; converter for Konami's KDT tracker format and PsyQ VAB
+         sample banks, as used by Silent Hill's BGM. Drop a <code>.KDT</code> and its
+         <code>.VAB</code>, hear it exactly as the PlayStation played it.</p>
+      <div class="feat">
+        <span>byte-identical PS1 SPU emulation</span><span>modern WebAudio mode</span>
+        <span>live visualization</span><span>playlist</span>
+        <span>.mid export</span><span>.sf2 export</span><span>.wav/.flac/.mp3 render</span>
+      </div>
+      <span class="open">Open the player</span>
+    </a>
+
+    <a class="card" href="camtrack.html">
+      <h2>CamTrack Editor</h2>
+      <p>Visual editor &amp; recorder for <code>camdat.json</code> — Silent Hill camera-path
+         data with day/night environments and per-track weather. Self-contained, works offline.</p>
+      <div class="feat">
+        <span>three.js preview</span><span>drag &amp; drop</span><span>offline</span><span>v13</span>
+      </div>
+      <span class="open">Open the editor</span>
+    </a>
+  </div>
+
+  <section class="about">
+    <h3>About</h3>
+    <p>Playback logic is a verbatim port of the original game's sound driver
+      (<a href="https://github.com/shdecompilations/silent-hill-decomp" target="_blank" rel="noopener">silent-hill-decomp</a>,
+      GPL-3.0) running on top of a cycle-faithful PlayStation SPU emulation ported from
+      <a href="https://github.com/libretro/swanstation" target="_blank" rel="noopener">swanstation</a> (GPL-3.0).
+      No game assets are distributed here — bring your own extracted files.</p>
+  </section>
+
+  <footer>
+    <span><code>sh-clock/tools</code> · GPL-3.0</span>
+    <span>accuracy first, always</span>
+  </footer>
+</div>
+</body>
+</html>
