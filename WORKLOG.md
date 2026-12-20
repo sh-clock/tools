@@ -1,0 +1,173 @@
+# WORKLOG — sh-clock/tools
+
+Shared coordination log for all agents working on this repo.
+**All parallel agents MUST log their audit findings here and cross-check each other's findings.**
+
+---
+
+## THE COMMANDMENTS (EMBEDDED — DO NOT REMOVE)
+
+- PRIORITIZE ACCURACY ABOVE ALL ELSE
+- PRIORITIZE ACCURACY ABOVE ALL ELSE
+- PRIORITIZE ACCURACY ABOVE ALL ELSE
+- TEST ALL WORK PRIOR TO SHIPPING
+- UTILIZE VLM and PIXEL PEEPING capabilities to ENSURE the OUTPUT IS CORRECT
+- DO NOT ONLY PERFORM A SMOKE TEST - A FULL AUDIT MUST BE CONDUCTED
+- USE MULTIPLE PARALLEL AGENTS TO PERFORM CONSTANT CODE CHECKS
+- Once an error is identified, pause, check the offending lines and surrounding context to ensure it is NOT a FALSE POSITIVE
+- If a separate platform is being used (i.e ESP32-S3 AND ESP32-P4, EMULATE IT AS BEST AS POSSIBLE)
+  - You do not have root. Download a reputable toolchain from a reputable source.
+  - IF POSSIBLE, use well ESTABLISHED EMULATORS to achieve this purpose.
+  IF THIS IS NOT POSSIBLE (i.e certain hardware components): ATTEMPT TO EMULATE ALL HARDWARE COMPONENTS using a HOMEMADE EMULATOR built VIA reputable DOCUMENTATION!
+- PRIORITIZE COPYING VERBATIM CODE FROM Open Source Projects that allow this (i.e Have GPL or similar licenses) (to reduce chance of LLM induced error)
+- PORT LOGIC where required, ensuring the functionality remains VERBATIM.
+- Once a SIGNIFICANT portion is written, launch 3+ parallel agents to AUDIT the new sections of code - IT IS BETTER TO PREVENT BUGS DURING THE WRITING OF CODE rather than HUNT them down in the future!
+- If ANY ERRORS are found, Continue launching audit agents until NO MORE ERRORS ARE FOUND
+- ENSURE ALL agents do not have a corrupted context - I.e ENSURE the AGENTS DO NOT ASSUME ANY CODE IS CORRECT - THEY MUST be CRITICAL and HARSH on their inspections
+- Perform CONSISTENT Pushes To an EXTERNAL REPO (if possible) to ENSURE PROGRESS IS NOT LOST should a hang or crash occur
+- VISUAL audits are just as important as code audits - DO NOT ASSUME THAT code translates to the correct visuals
+- YOU ARE NOT TO stop AUDITING until ALL ERRORS have been removed
+- AUDITING MUST be conducted like a REAL HUMAN DEVELOPER.
+  - This means ACTUALLY COMMUNICATING with the UI and ENSURING it works AS INTENDED.
+  - You are ALLOWED and ENCOURAGED to use harnesses AND debugging code - as long as it is on a separate branch.
+- PARALLEL agents MUST utilize the shared WORKLOG.MD to COORDINATE audits - I.e they are to combine all found errors and cross check them.
+- ACCURACY IS VALUED OVER EVERYTHING
+- Efficiency is the SECOND most valued thing - CODE MUST BE EFFICIENT!
+  An example of what NOT to do is to write a full FIPS js implementation of AES when the native crypto libraries exist!
+- Do NOT use shortcuts. Do not use MANUAL PATCHES/HACKS - ALL CODE MUST BE FULLY UNDERSTOOD - Do **NOT** implement patches/hacks to 'fix' the OUTPUT!!
+- If CONTEXT is running out: STOP and report what has been done. The ORDER to CONTINUE will be GIVEN!
+- READ RELEVANT CODE FULLY - DO NOT SKIM READ
+- DO NOT HALLUCINATE OR 'overthink' REFERENCES UNTIL HARD EVIDENCE can be EXTRACTED from REAL REPOS OR relevant DOCUMENTATION
+- DO NOT ASSUME ANYTHING WITHOUT EVIDENCE
+- The KEY AIM is for PRODUCTION READY, BUG FREE CODE. If there are BUGS unearthed by normal usage, you HAVE FAILED.
+- Once the code is written and audited, STRESS TEST with multiple parallel agents with Common AND niche cases.
+  THIS must COVER A significant proportion of use cases.
+  If errors are unearthed, YOU MUST FIX THEM using the method PINNED ABOVE.
+  DO NOT apply a FIX, NOT TEST AND SHIP. YOU MUST CONTINUE FIXING AND TESTING UNTIL NO ERRORS ARE FOUND.
+  DO NOT BE LAZY. You MUST ACT AS IF YOU ARE A REAL DEVELOPER, but EVEN MORE METICULOUS.
+- If a GITHUB PAT is given, (you should be) allowed to utilize github codespaces. This is not free - however it is ALLOWED (AND ENCOURAGED) to use it to speed up builds, run parallel tasks, etc,
+  but as it is not free, you are to ensure you do not overbill (by ensuring to TURN IT OFF when you are done, AND ensuring the codespace is as clean as possible (to avoid storage charges) (limit is monthly quota of 120 core hours of compute (equivalent to 60 hours of runtime on a 2-core machine) and 15 GB of storage)
+- You are allowed to use as much storage as you like, as long as it fits within 15GB/month (this also means you can temporarily exceed, provided you clear it asap). The internet speed on the codespaces are fast too, so don't be afraid to download toolchains in parallel
+- Another benefit is you have root and SSH and decent compute power plus larger storage PLUS (free) permeanant repo storage for code - use these to your advantage.
+- The same goes for github actions - you are allowed and encouraged to use it if it is a faster alternative. However, you are to ensure the artifacts DO NOT bill me (i.e over the free limit).
+  An EXCEPTION to this rule is if you are using github actions to build a test file instead of doing it locally (again, encouraged) - that is NOT confirmed to be the release build (i.e buggy, testing, etc). You are allowed to keep the artifact for as long as needed to test the program. Clear it once done.
+- Your inbuilt summary is almost always outdated or wrong, do not rely on it during thinking time.
+- Note: your sandbox is very unreliable and will clear periodically (assume every new prompt). Do NOT rely on it for long term storage!
+- If Crashes occur, READ the worklog AND check sandbox state. If Sandbox is wiped, reclone repos (that is exactly why I want consistent remote pushes)
+- DO NOT BE LAZY. DO NOT FAIL.
+- IF IT IS NOT POSSIBLE TO MEET THESE COMMANDMENTS, STOP AND REPORT WHY.
+- RESPOND IN ENGLISH ONLY.
+- ACCURACY IS VALUED OVER EVERYTHING (x2 for good measure)
+
+---
+
+## REPO PURPOSE
+
+Browser tools for Silent Hill (PS1) modding/research, served via GitHub Pages.
+License: GPL-3.0 (matches the silent-hill-decomp sources we port from).
+
+## ACCURACY REFERENCE SOURCES (VERIFIED — DO NOT SECOND-GUESS)
+
+These were all verified against real game data on 2026-12-21:
+
+1. **Sequencer (libsd)**: `silent-hill-decomp/src/bodyprog/libsd/smf_mid.c`, `smf_io.c`,
+   `smf_snd.c`, `smf_main.c`, `smf_tables.h` (GPL-3.0, shdecompilations/silent-hill-decomp).
+   Verbatim port target. Key facts:
+   - KDT1 header: `form[4]` "KDT1" (or "KDT " with 0x50-byte header), `u32 size`, `u32 tickdiv`,
+     `u32 trackCount`, `u16 trackSizes[trackCount]`, tracks start at `0x10 + trackCount*2` (KDT1)
+     or `0x50` (KDT ). Verified against real files: tickdiv=480 for all SH1 BGM.
+   - Track events (readtrack2): byte<0x80 = note-on (next byte velocity, 0 = keyoff);
+     0x80|x with x: 0x4A keyoff, 0x4B keyoff(+ret1), 0x47 tempo (`(c1*2)+2`), 0x48 pitchbend,
+     0x49 progchange, 0x46 channel select, 0x7F EOF, default → control change 0xB0.
+   - Sequencer tick (midi_smf_main): RCNT2 @ `SetRCnt(RCntCNT2, 7328, RCntMdINTR)` =
+     sysclk/8 (4.2336 MHz) counter, target 7328 → interrupt every 7328/4233600 s =
+     **577.8704 Hz** (= 58624 sysclk ticks; sysclk = 33868800 Hz; SPU sample = 768 sysclk ticks
+     → sequencer tick every 76.3333 samples).
+   - midi_vsync (envelope/LFO) every **12** sequencer ticks = 48.156 Hz (from smf_timer's
+     sd_timer_sync >= 11 logic).
+   - Per-track tempo accumulator: `tempo_14 += tempo2_16`; `if (tempo_14 > 0xFF) { tempo_14 &= 0xFF; consume one delta tick }`.
+     Default tempo2_16 = 104.
+   - delta_time_conv (tickdiv→internal): 48→×2.5, 96→×1.25, 192/240→÷2, 288/360→÷3,
+     384/480→÷4 (with remainder), 768/960→÷8. 480→÷4 (120 internal ticks/quarter).
+   - SdSetTickMode(1) + SdSetReservedVoice(24) confirmed in sd_call.c SD_Init. Retail game
+     uses ONLY the RCNT2 timer path (smf_vsync/VSyncCallback NOT registered - verified).
+2. **PSX SPU**: `swanstation/src/core/spu.cpp` + `spu.h` (GPL-3.0, libretro/swanstation).
+   Verbatim port target: ADPCM decode (filter tables, shift clamp 13-15→9), gaussian
+   interpolation table, ADSR table (rate<48 vs ≥48), counter layout (interpolation index
+   bits 4-11, sample index bits 12-16), volume register semantics (fixed = reg15×2),
+   ApplyVolume `(s*vol)>>15`, Clamp16, reverb (Mednafen algorithm, down/upsample buffers),
+   per-sample voice processing order, KON/KOFF applied after first sample of batch.
+3. **PsyQ libspu semantics** (from FFT decomp (SCUS-942.21), lain decomp, ps2sdk — all public):
+   - SpuSetKey: writes KON/KOFF regs + maintains host-side `_spu_keystat`.
+   - SpuGetKeyStatus: `keyed ? (adsrVol>0 ? 1 /*SPU_ON*/ : 3 /*SPU_ON_ENV_OFF*/)
+     : (adsrVol>0 ? 2 /*SPU_OFF_ENV_ON*/ : 0 /*SPU_OFF*/)`.
+   - SpuSetVoiceAttr: vol reg = `vol & 0x7FFF` (volmode 0); pitch raw; addresses >>3;
+     ADSR1/ADSR2 raw writes override the AR/DR/SR/RR/SL/a_mode decomposition (libsd only
+     ever uses mask 0x6019F with raw ADSR1/2 or rr_off(0,0) — a_mode is dead code).
+   - Reverb: game uses SdUtSetReverbType(1) = SPU_REV_MODE_ROOM. Preset (from SH1's own
+     `_spu_rev_param` table in smf_tables.h, matches nocash "Space small"):
+     dAPF1=0x007D dAPF2=0x005B vIIR=0x6D80 vCOMB1=0x54B8 vCOMB2=0xBED0 vCOMB3=0 vCOMB4=0
+     vWALL=0xBA80 vAPF1=0x5800 vAPF2=0x5300 mLSAME=0x04D6 mRSAME=0x0333 mLCOMB1=0x03F0
+     mRCOMB1=0x0227 mLCOMB2=0x0374 mRCOMB2=0x01EF dLSAME=0x0334 dRSAME=0x01B5 mLDIFF=0
+     mRDIFF=0 mLCOMB3=0 mRCOMB3=0 mLCOMB4=0 mRCOMB4=0 dLDIFF=0x01B4 dRDIFF=0x0136
+     mLAPF1=0x00B8 mRAPF1=0x005C mLAPF2=0x0000 mRAPF2=0x0000 vLIN=0x8000 vRIN=0x8000.
+     Work area base mBASE=0xFB28 (old libspu `_spu_rev_startaddr[1]`, lain decomp; =
+     byte 0x7D940, size 0x26C0 = sd_reverb_area_size[1]). Reverb depth: game init calls
+     SdUtSetReverbDepth(20,20) → vLOUT=vROUT=20<<8=0x1400. BGM playback does NOT change
+     reverb depth (only ambient VAB tasks 170-204 do).
+   - SpuSetReverbModeParam mode 1 zeroes depths when mode changes.
+4. **VAB format**: VabHdr (32B: form/ver/id/fsize/reserved0/ps/ts/vs/mvol/pan/attr1/attr2/reserved1),
+   ProgAtr[128] @0x20 (16B each), VagAtr[256] @0x820 (32B each), vag address table u16[vs]
+   @ (0x820 + ps*0x200), VB data @ (0xA20 + ps*0x200). Verified vs C.VAB.
+5. **KDT↔VAB pairing** (from g_AudioData + g_BgmTaskLoad, USA): same-letter pairs
+   (A2.KDT+A2.VAB, B+B, C+C, ... Z4+Z4). Real files available at PoC repo `input/SND/`.
+6. **Game volume chain for BGM**: volumeBgm=40 (Q7), globalVolumeBgm=127 →
+   SdSeqSetVol(0, (40*127)>>7 = 39, 39) → sd_seq_mvoll/mvolr = 39.
+   midi_master_vol_538 initial = 127 (set in sound_seq_off).
+7. **BGM VAB SPU placement**: SdVabOpenHeadSticky(vabHdr, vabId=3, 0x58F50) →
+   vb_start_addr = 0x58F50. VAG addresses = 0x58F50 + (sum of vag table entries × 8).
+
+## BGM PLAYBACK PIPELINE (HW/byte-identical mode)
+
+```
+RCNT2 IRQ (577.8704 Hz, every 58624 sysclk)
+  └─ midi_smf_main(): for each of 2 song slots (game uses slot 0 for BGM):
+       for each track (≤32): tempo accumulate → maybe fire events → key_on/key_off/
+       control_change/program_change/pitch_bend (ports of smf_io.c, integer math)
+  every 12th IRQ: midi_vsync() [midi_mod, midi_porta, vib_calc, tre_calc, random_calc,
+       pitch_calc, tremoro volume updates] + SdAutoKeyOffCheck()
+SPU @ 44100 Hz: swanstation port (ADPCM, ADSR, gauss interp, vol sweeps, reverb ROOM,
+       main volume, clamp) → stereo s16
+Main volume: SdSetMVol — hmm, verify: game calls SsSetMVol? sd_call SD_Init does NOT call
+SdSetMVol; PsyQ SpuInit default main volume = 0x3FFF? → VERIFY (see Open Questions).
+```
+
+## OPEN QUESTIONS / RISKS
+
+- [RESOLVED] SPU main volume: `SD_InitStruct` calls `SdSetMVol(Q7_CLAMPED(1.0), Q7_CLAMPED(1.0))`
+  = SdSetMVol(127,127) → main volume regs 0x1F801D80/D82 = `127<<7` = **0x3F80** fixed mode
+  (swanstation level = 0x3F80×2 = 0x7F00). Game-mute path can lower it; player keeps 0x3F80.
+- [RESOLVED] RCNT2 clock: sysclk/8 (verified via lain SetRCnt: `!(mode & RCntMdSC) → RCNT_MODE_DIV8_CLOCK`,
+  and swanstation timers.cpp external_counting_enabled → div8 path).
+- [RESOLVED] Timer target semantics: counter resets AT target (swanstation CheckForIRQ:
+  `counter >= target && old < target` → period = target ticks) → 577.8704 Hz.
+- [RESOLVED] KDT header field widths: u32 tickdiv @8, u32 trackCount @0xC (verified on real
+  files: tickdiv=480, high halfwords zero; kdt-tool's u16 reads work by coincidence).
+- [RESOLVED] SPU RAM layout for BGM: VAB3 body @ 0x58F50. Reverb work area @ 0x7D940-0x7FFFF.
+  SdSpuMallocWithStartAddr(0x58F50, vbSize) — must mirror allocation bookkeeping for
+  correctness of VAG offsets (but BGM uses fixed start addr so offsets are deterministic).
+
+## FILE MAP
+
+- `camtrack.html` — CamTrack Editor v13 (moved from sh-clock/PoC tools/camtrack.html 2026-12-21)
+- `index.html` — landing page
+- `kdt-player/` — KDT Player (new tool)
+
+## CHANGE LOG
+
+### 2026-12-21 (agent: main)
+- Cloned PoC + tools repos; verified all reference sources above against real game data.
+- Moved camtrack.html into tools repo.
+- Added landing page (index.html).
+- Enabled GitHub Pages (source: main branch /root).
+- KDT player: architecture defined (see kdt-player/). Core ports in progress.
