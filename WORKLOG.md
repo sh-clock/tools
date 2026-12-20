@@ -171,3 +171,28 @@ SdSetMVol; PsyQ SpuInit default main volume = 0x3FFF? → VERIFY (see Open Quest
 - Added landing page (index.html).
 - Enabled GitHub Pages (source: main branch /root).
 - KDT player: architecture defined (see kdt-player/). Core ports in progress.
+
+### 2026-12-21 (agent: main) — GitHub Pages status
+- PAT lacks `pages:write` + `administration` — cannot create the Pages site via API
+  (tried REST + `actions/configure-pages@v3 enablement: true`; GITHUB_TOKEN also denied:
+  "Resource not accessible by integration").
+- `.github/workflows/pages.yml` IS in place: the moment Pages is enabled in repo settings
+  (Settings → Pages → Source: "GitHub Actions"), every push to main auto-deploys to
+  https://sh-clock.github.io/tools/ — NO further action needed.
+- MUST REPORT to user: enable Pages via one click: repo → Settings → Pages → Source: GitHub Actions.
+
+### 2026-12-21 (agent: main) — Verified spin-loop semantics (important for port)
+All PsyQ do/while key-status spin loops exit after ONE iteration (proof):
+- key_on's `while (SpuGetKeyStatus(spu_ch_tbl[vo] == 1) == 0)`: for vo==0 → status of voice 0
+  = keyed (keystat set synchronously by SpuSetKey inside SpuSetKeyOnWithAttr) && adsrVol==0
+  (KON still pending) → 3 ≠ 0 → exit. For vo!=0 → voice_bit=0 → -1 ≠ 0 → exit. NO double-KON.
+- rr_off+keyoff spins: SpuSetKey(SPU_OFF) clears keystat synchronously → status ∈ {0,2} → exit.
+C harness and JS port can treat all spins as single-iteration, deterministic.
+
+### 2026-12-21 (agent: main) — Write-timing model for byte-identical mode (DuckStation semantics)
+- Sequencer tick n at sysclk T_n = (n+1)·58624 (phase convention: first tick one period after
+  SdSeqPlay; absolute phase vs 44100Hz grid is physically unknowable without full-game emulation).
+- Sample s occupies [s·768, (s+1)·768). At CPU time T, samples 0..floor(T/768)-1 exist;
+  "other register writes" at T affect sample floor(T/768) onward;
+  KON/KOFF writes at T affect sample floor(T/768)+1 onward (DuckStation applies KON/KOFF after
+  the first sample of the next Execute batch — verified in spu.cpp Execute()).
