@@ -196,3 +196,19 @@ C harness and JS port can treat all spins as single-iteration, deterministic.
   "other register writes" at T affect sample floor(T/768) onward;
   KON/KOFF writes at T affect sample floor(T/768)+1 onward (DuckStation applies KON/KOFF after
   the first sample of the next Execute batch — verified in spu.cpp Execute()).
+
+### 2026-12-21 (agent: main) — BYTE-IDENTICAL CORE VERIFIED ✔
+The JS hardware engine (kdt-player/js/core/) produces SAMPLE-FOR-SAMPLE IDENTICAL output
+to the C reference harness (which compiles the ACTUAL decomp libsd C code) for ALL 40
+Silent Hill BGM songs (KDT+VAB pairs, 6s each = 529200 samples each):
+  `cd kdt-player && node tests/node/compare.js --all` → 40/40 PASS.
+
+Two bugs were found and fixed during verification (both caught by the golden comparison):
+1. ProgAtr.mpan parsed from offset 5 (reserved0) instead of offset 4 → wrong panning.
+2. reverb4422 middle term used src[base+38] instead of src[base+19] (C reads src[19]
+   halfwords from the pointer — the middle non-zero coefficient sits between src[18]
+   and src[20]) → ±1 reverb output errors.
+
+Golden set + C harness live in /home/z/work/ref (sandbox); goldens are reproducible:
+  gcc ... kdt_ref main.c sh_spu.c libspu_shim.c libapi_shim.c libsd/*.c
+  ./kdt_ref <KDT> <VAB> 6 golden/<name>.wav
