@@ -28,9 +28,16 @@ ShSpu g_spu;
 
 /* game-side hooks (retail: nullsub / audio-idx bookkeeping only) */
 static u16 g_audio_playing_idx[24];
+u32 g_cur_tick = 0; /* for CC logging */
 #ifdef HARNESS_DEBUG
 void func_800485B0(s16 a, u8 b, u8 c, s16 d, s16 e) { printf("[DBG] note_on vo=%d note=%d ch=%d volL=%d volR=%d\n", a, b, c, d, e); }
-void func_800485B8(s32 a, u8 b, u32 c) { printf("[DBG] midi_info type=%d ch=%d val=%d\n", a, b, c); }
+void func_800485B8(s32 a, u8 b, u32 c)
+{
+    if (a == 3) /* SD_MIDI_VOL */
+        printf("[CC7] tick=%u ch=%d vol=%d\n", g_cur_tick, b, c);
+    else
+        printf("[DBG] midi_info type=%d ch=%d val=%d\n", a, b, c);
+}
 #else
 void func_800485B0(s16 a, u8 b, u8 c, s16 d, s16 e) { (void)a;(void)b;(void)c;(void)d;(void)e; }
 void func_800485B8(s32 a, u8 b, u32 c) { (void)a;(void)b;(void)c; }
@@ -40,6 +47,85 @@ void func_800485C0(s32 idx) { if (idx >= 0 && idx < 24) g_audio_playing_idx[idx]
 #define SYSCLK_PER_SEQ_TICK 58624      /* 7328 * 8 */
 #define SYSCLK_PER_SAMPLE   768
 #define BGM_VAB_SPU_ADDR    0x58F50
+
+/* ---- Game BGM layer model (from silent-hill-decomp sd_dat.c, VERBATIM) ----
+ * g_Sd_SongLayerChannels[set][ch]: the layer (0..7) each MIDI channel belongs
+ * to for the song played with channel-set task 0x300+set. Layer 0 = base layer
+ * (channels keep their AUTHORED CC7 volume; the layer value drives the SEQUENCE
+ * volume instead). Layers 1..7 are enabled/disabled by the game at runtime
+ * (Bgm_LayersUpdate); steady state: enabled layer channels get CC7=127,
+ * disabled get CC7=0 (Sd_MidiChannelsVolumeSet -> SdSetMidiVol -> CC7 write). */
+static const u8 g_layer_rows[41][16] = {
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 5, 5, 6, 0, 0, 0, 1, 1, 1, 0, 0 },
+    { 0, 2, 2, 2, 0, 4, 3, 6, 6, 5, 6, 1, 1, 1, 0, 0 },
+    { 0, 2, 2, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 1, 2, 2, 2, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 3, 5, 5, 4, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 3, 3, 1, 2, 6, 4, 5, 1, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 3, 3, 4, 5, 6, 6, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 1, 2, 3, 4, 5, 5, 5, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 4, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 3, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 1, 1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 3, 4, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0 }
+};
+
+/* Song base name -> channel-set row (g_BgmTaskLoad/g_BgmChannelSetTask/g_AudioData
+ * cross-reference, USA version). bgmIdx: A2=2 B=3 B2=4 C=5 C2=6 D=7 D2=8 E=9 E2=10
+ * F=11 F2=12 G=13 G2=14 H=15 H2=16 I=17 J=18 J2=19 K=20 K2=21 L=22 M=23 N=24 O=25
+ * P=26 Q=27 R=28 S=29 T=30 T2=31 U=32 UFO=33 V=34 W2=35 X=36 Y=37 Z=38 Z2=39 Z3=40 Z4=41. */
+static const struct { const char *name; u8 set; } g_song_sets[] = {
+    { "A2", 1 }, { "B", 2 }, { "B2", 3 }, { "C", 4 }, { "C2", 5 }, { "D", 6 },
+    { "D2", 7 }, { "E", 8 }, { "E2", 9 }, { "F", 10 }, { "F2", 11 }, { "G", 12 },
+    { "G2", 13 }, { "H", 15 }, { "H2", 16 }, { "I", 17 }, { "J", 18 }, { "J2", 19 },
+    { "K", 20 }, { "K2", 21 }, { "L", 22 }, { "M", 23 }, { "N", 24 }, { "O", 25 },
+    { "P", 26 }, { "Q", 27 }, { "R", 28 }, { "S", 29 }, { "T", 30 }, { "T2", 31 },
+    { "U", 33 }, { "UFO", 34 }, { "V", 35 }, { "W2", 36 }, { "X", 37 }, { "Y", 38 },
+    { "Z", 14 }, { "Z2", 39 }, { "Z3", 40 }, { "Z4", 32 }
+};
+
+static int detect_song_set(const char *kdt_path)
+{
+    const char *base = strrchr(kdt_path, '/');
+    base = base ? base + 1 : kdt_path;
+    char name[16];
+    size_t n = 0;
+    while (base[n] && base[n] != '.' && n < sizeof(name) - 1) { name[n] = base[n]; n++; }
+    name[n] = 0;
+    for (size_t i = 0; i < sizeof(g_song_sets) / sizeof(g_song_sets[0]); i++)
+        if (strcmp(name, g_song_sets[i].name) == 0)
+            return g_song_sets[i].set;
+    return 0; /* unknown file: no layer mapping (plays authored) */
+}
 
 static u8 *read_file(const char *path, size_t *size)
 {
@@ -76,13 +162,28 @@ static void write_wav(const char *path, const s16 *pcm, size_t frames)
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <file.KDT> <file.VAB> <seconds> [out.wav] [out.log]\n", argv[0]);
+        fprintf(stderr, "usage: %s <file.KDT> <file.VAB> <seconds> [out.wav] [out.log] [--set N] [--layers M] [--authored]\n"
+                        "  --set N     channel-set row 0..40 (default: auto from KDT filename; 0 = none)\n"
+                        "  --layers M  layer enable mask, bit0..6 = layers 1..7 (default 0x7F = all on)\n"
+                        "  --authored  raw authored playback (no layer volume overrides)\n", argv[0]);
         return 1;
     }
     const char *kdt_path = argv[1], *vab_path = argv[2];
     double seconds = atof(argv[3]);
-    const char *wav_path = argc > 4 ? argv[4] : "ref_out.wav";
-    const char *log_path = argc > 5 ? argv[5] : NULL;
+    const char *wav_path = argc > 4 && argv[4][0] != '-' ? argv[4] : "ref_out.wav";
+    const char *log_path = (argc > 5 && argv[5][0] != '-') ? argv[5] : NULL;
+
+    int layer_set = -1;   /* -1 = auto-detect from filename */
+    u32 layer_mask = 0x7F; /* layers 1..7 enabled */
+    int authored_mode = 0;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--set") == 0 && i + 1 < argc) layer_set = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) layer_mask = (u32)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--authored") == 0 || getenv("AUTHORED_MODE")) authored_mode = 1;
+    }
+    if (layer_set < 0) layer_set = detect_song_set(kdt_path);
+    if (layer_set > 40) layer_set = 0;
+    const u8 *layer_row = layer_set ? g_layer_rows[layer_set] : NULL;
 
     size_t kdt_size, vab_size;
     u8 *kdt = read_file(kdt_path, &kdt_size);
@@ -141,15 +242,21 @@ int main(int argc, char **argv)
 
         /* smf_timer() body (sd_interrupt_start_flag true, sd_int_flag false) */
         /* sd_int_flag2 handling elided (single-threaded) */
+        g_cur_tick = tick_n;
         midi_smf_main();
 
-        /* Layer volumes: the game's BGM layer engine (bgm_update.c) overrides channel
-         * volumes via SdSetMidiVol every frame; songs only author CC7 at song start.
-         * Harness convention (documented): apply "all layers on" (127) at tick 10,
-         * i.e. ~17ms after start — after the song's initial CC7 events. */
-        if (tick_n == 10 && !getenv("AUTHORED_MODE")) {
-            for (int ch = 0; ch < 16; ch++)
-                SdSetMidiVol(0, ch, 127);
+        /* Game BGM layer model (sd_call.c Sd_MidiChannelsVolumeSet semantics):
+         * steady state, asserted every tick from tick 10 (after the song's own
+         * start-of-song CC7 events; in-game the layer engine re-asserts every
+         * game frame, so any song CC7 is overridden within one frame).
+         * - layer-0 channels: NEVER overridden (authored CC7 applies).
+         * - layer v (1..7) channels: CC7=127 when enabled, 0 when disabled. */
+        if (layer_row && !authored_mode && tick_n >= 10) {
+            for (int ch = 0; ch < 16; ch++) {
+                u8 v = layer_row[ch];
+                if (v == 0) continue;
+                SdSetMidiVol(0, ch, (layer_mask >> (v - 1)) & 1 ? 127 : 0);
+            }
         }
         if (timer_sync >= 11) {
             midi_vsync();

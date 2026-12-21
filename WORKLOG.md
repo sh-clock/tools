@@ -165,6 +165,67 @@ SdSetMVol; PsyQ SpuInit default main volume = 0x3FFF? → VERIFY (see Open Quest
 
 ## CHANGE LOG
 
+### 2026-12-21 (session 3: audit round — user reports "distorted HW audio, broken modern mode")
+
+User reports: HW emulation "incredibly distorted", sounds "just wrong"; modern mode broken.
+Full re-audit of the C harness vs the REAL swanstation source + the game's BGM layer system
+(both previously only self-verified) found THREE genuine accuracy bugs, all fixed:
+
+1. **Reverb IIR_SRC_B cross missing (C harness sh_spu.c + js/core/spu.js).**
+   Real swanstation ProcessReverb reads `IIR_SRC_B[lr ^ 1]` — the IIR input B source is
+   CROSSED (left reads IIR_SRC_B1, right reads IIR_SRC_B0). Both our C port and JS port used
+   the uncrossed B0/B1. Since JS was verified against C (not against swanstation), the golden
+   comparison was self-consistently WRONG. Reverb character audibly wrong. FIXED in both;
+   goldens regenerated.
+2. **Channel mix: blanket CC7=127 was NOT a game state.** The game's BGM layer engine
+   (bgm_update.c + sd_call.c Sd_MidiChannelsVolumeSet):
+   - Layer-0 channels (g_Sd_SongLayerChannels[set][ch] == 0): NEVER volume-overridden →
+     they play at their AUTHORED CC7 (default 127). Songs author real CC7 values
+     (B2: ch0=43, ch1=79, ch6=64; C: ch3/ch4=95; several songs author CC7=0 on ALL
+     channels at tick 1!).
+   - Layer 1..7 channels: driven to CC7=127 (enabled) or 0 (disabled) every game frame,
+     overriding authored CC7 (steady state; ramps at map-dependent fade speeds).
+   - Layer-0 volume scales the SEQUENCE volume (Sd_MidiChannelsVolumeSet(0,...) →
+     volumeBgm → SdSeqSetVol) — steady state 40 → Q7_MULT(40,126)=39.
+   - Which layers are enabled is RUNTIME GAME STATE (map events/fear — not in the files).
+     Player convention: all layers ON (max-tension state) by default + per-layer toggles;
+     harness: --set N (auto from filename), --layers MASK, --authored.
+   Old harness forced SdSetMidiVol(0, ch, 127) on ALL channels at tick 10 — e.g. B2's
+   ch0 played 3x too loud (127 vs authored 43). FIXED in harness main.c + js engine
+   (new js/core/layers.js with the VERBATIM 41×16 g_Sd_SongLayerChannels table and
+   bgmIdx→set mapping from g_BgmTaskLoad × g_BgmChannelSetTask × audio_data.USA.inc).
+   Layer asserts: every tick from tick 10 (in-game the layer engine re-asserts every
+   game frame; steady state is constant 127/0).
+3. **SF2 export skipped empty-VAG tones (modern mode + SF2 export audibly wrong).**
+   Hardware: an empty VAG's start address (cumulative size table) equals the NEXT VAG's
+   start address — the voice plays the following VAG's ADPCM data with its loop flags.
+   C.VAB VAG 1 is empty; its tone (key 50) was silently dropped. FIXED: empty VAGs alias
+   forward to the next non-empty VAG (tone keeps its own center/shift/ADSR; sample = the
+   aliased VAG's data). Test reference model updated; 90/90 VABs + 349 TSF notes PASS.
+
+Also fixed: harness psyq/libspu.h stub had SPU_VOICE_NOTE/SAMPLE_NOTE masks swapped vs the
+real psyq header (unused by libsd — cosmetic), and verified VERBATIM: vendored libsd files
+byte-identical to decomp; harness VabHdr/ProgAtr/VagAtr struct layouts match real psyq
+(sizeof 32/16/32 on GCC, VagAtr.adsr1 @16); Q12(0.0312f)=127 (TO_FIXED truncates) so the
+layer steady state is exactly CC7=127 / seq vol 39; ADSR table/envelopes/sweeps/DecodeBlock/
+Interpolate/SampleVoice/Execute/noise/KON-KOFF timing all match real swanstation line-by-line
+(audited every function; the only divergence found was the IIR_SRC_B cross). VagAtr.mode
+bit 2 drives per-voice reverb send (libsd key_on; B2: 7 reverb tones, C: 14, T: 5).
+mBASE×8 bytes confirmed (value<<2 halfwords, work area = top of SPU RAM — perfect fit).
+
+VERIFIED after fixes: 40/40 songs byte-identical JS vs corrected C (6s each,
+`scripts/regen_goldens.sh`). Demo files (B2/C/T pairs in upload/, md5-identical to game
+files) verified over 10s.
+
+#### Modern engine replacement (in progress)
+- spessasynth_lib 4.4.x + spessasynth_core (Apache-2.0) cloned, built: self-contained ESM
+  bundle (esbuild) + official worklet processor. Integration: VAB→SF2 (our fixed exporter)
+  + KDT→MIDI (game tempo + loop markers, SpessaSynth detects "loopStart"/"loopEnd" markers)
+  → WorkletSynthesizer + Sequencer (realtime) / startOfflineRender (export).
+- Velocity: driver scales note volume LINEARLY (vel/127, smf_io.c l_vol×velo>>7).
+  SpessaSynth velocity curve measured empirically (see below).
+- Master gain for modern mode: seq vol 39/127 (game loudness) applied at the adapter.
+
 ### 2026-12-21 (agent: main)
 - Cloned PoC + tools repos; verified all reference sources above against real game data.
 - Moved camtrack.html into tools repo.

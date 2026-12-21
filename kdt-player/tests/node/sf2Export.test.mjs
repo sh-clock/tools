@@ -169,14 +169,18 @@ function refExpectedModel(vabBytes, { includeUnusedPrograms = false } = {}) {
       referencesVag = true;
       if (attr.vag < 1 || attr.vag > vab.vs) continue;
       if (Math.min(127, attr.min) > Math.min(127, attr.max)) continue;
-      if (vab.sizes[attr.vag - 1] < 2) continue;
-      let idx = sampleByVag.get(attr.vag);
+      // Empty-VAG aliasing: hardware start address of an empty VAG equals the
+      // next VAG's start address (cumulative size table) — alias forward.
+      let vag = attr.vag;
+      while (vag <= vab.vs && vab.sizes[vag - 1] < 2) vag++;
+      if (vag > vab.vs) continue;
+      let idx = sampleByVag.get(vag);
       if (idx === undefined) {
-        const dec = refDecodeVag(vab, attr.vag);
+        const dec = refDecodeVag(vab, vag);
         if (!dec || dec.pcm.length === 0) continue;
         idx = samples.length;
-        sampleByVag.set(attr.vag, idx);
-        samples.push({ vag: attr.vag, pcm: dec.pcm, loop: dec.loop });
+        sampleByVag.set(vag, idx);
+        samples.push({ vag, pcm: dec.pcm, loop: dec.loop });
       }
       zones.push({ attr, sampleIndex: idx });
     }

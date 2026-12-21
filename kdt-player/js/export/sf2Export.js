@@ -54,12 +54,17 @@
 //  - One SF2 preset (bank 0, preset = program number) per VAB program that has at
 //    least one usable tone; one SF2 instrument per such program (SF2 presets are
 //    1:1 with instruments here); one instrument zone per tone.
-//  - A tone is usable when vag != 0, 1 <= vag <= vs, its key range is playable
-//    (min <= max after clamping both to 0..127) and the VAG has >= 16 bytes of data
-//    (one full ADPCM block). VAG numbers are 1-based; VAG n's data starts at
-//    8 * sum(sizes[0..n)) in the VB region. Tones referencing empty (size 0) VAGs
-//    are skipped: on hardware their start address aliases the FOLLOWING VAG's data
-//    (SPU addresses are linear), which cannot be expressed per-sample in SF2.
+//  - A tone is usable when vag != 0, 1 <= vag <= vs and its key range is
+//    playable (min <= max after clamping both to 0..127). Tones referencing
+//    EMPTY VAGs (size < 16 bytes) are ALIASED to the next non-empty VAG:
+//    on hardware the start address is the cumulative sum of the size table,
+//    so an empty VAG n starts exactly where VAG n+1 starts — the voice plays
+//    the following VAG's ADPCM data (with ITS loop flags, which live in the
+//    data blocks). The alias reproduces this exactly: the zone points at the
+//    aliased VAG's sample while keeping the tone's own center/shift/ADSR.
+//    If every VAG from the referenced one to the last is empty, hardware
+//    plays past the VAB body (other SPU RAM) — not expressible; the tone is
+//    skipped (documented).
 //  - Multiple tones may reference the same VAG; each VAG is decoded once and all
 //    zones share one shdr sample. The first referencing tone (program/tone order)
 //    donates its center note as the sample's originalPitch; tones with a different
@@ -509,15 +514,20 @@ export function exportSf2(vabBytes, options = {}) {
       if (attr.vag < 1 || attr.vag > vab.vs) continue;  // dangling VAG number
       const lo = Math.min(127, attr.min), hi = Math.min(127, attr.max);
       if (lo > hi) continue;                             // unplayable on hardware
-      if (vab.sizes[attr.vag - 1] < 2) continue;         // < 16 bytes: no ADPCM block
 
-      let sIdx = sampleByVag.get(attr.vag);
+      // Empty-VAG aliasing (hardware semantics, see header comment): the start
+      // address of an empty VAG equals the next VAG's start address.
+      let vag = attr.vag;
+      while (vag <= vab.vs && vab.sizes[vag - 1] < 2) vag++;
+      if (vag > vab.vs) continue;    // empty through the end: post-VAB RAM (skip)
+
+      let sIdx = sampleByVag.get(vag);
       if (sIdx === undefined) {
-        const dec = decodeVag(vab, attr.vag);
+        const dec = decodeVag(vab, vag);
         if (!dec || dec.pcm.length === 0) continue;      // unusable data
         sIdx = samples.length;
-        sampleByVag.set(attr.vag, sIdx);
-        samples.push({ name: `VAG ${attr.vag}`, pcm: dec.pcm, loop: dec.loop });
+        sampleByVag.set(vag, sIdx);
+        samples.push({ name: `VAG ${vag}`, pcm: dec.pcm, loop: dec.loop });
       }
       zones.push({ attr, sampleIndex: sIdx });
     }

@@ -6,6 +6,7 @@
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { HwEngine } from '../../js/core/engine.js';
+import { detectSongSet, LayerConfig } from '../../js/core/layers.js';
 
 function readWav(path) {
   const d = readFileSync(path);
@@ -32,8 +33,10 @@ function compare(kdtPath, vabPath, goldenPath, seconds) {
   const golden = readWav(goldenPath);
 
   const eng = new HwEngine();
+  // Game layer model: same auto-detection as the C harness (KDT base name ->
+  // channel-set row; all layers enabled, steady state).
+  eng.layerConfig = new LayerConfig(detectSongSet(kdtPath), 0x7F, false);
   eng.load(kdt, vab);
-  eng.layerVolumes = new Uint8Array(16).fill(127); // match the C harness (all layers on @ tick 10)
   eng.play();
   const out = eng.renderSeconds(seconds);
 

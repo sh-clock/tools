@@ -403,7 +403,9 @@ export class SPU {
         if (this.cnt_reverb_master_enable) {
           const inCoef = lr === 0 ? R[REV.IN_COEF_L] : R[REV.IN_COEF_R];
           const IIR_SRC_A = lr === 0 ? REV.IIR_SRC_A0 : REV.IIR_SRC_A1;
-          const IIR_SRC_B = lr === 0 ? REV.IIR_SRC_B0 : REV.IIR_SRC_B1;
+          // VERBATIM swanstation: IIR_SRC_B[lr ^ 1] — the source is CROSSED
+          // (left channel reads IIR_SRC_B1, right reads IIR_SRC_B0).
+          const IIR_SRC_B = lr === 0 ? REV.IIR_SRC_B1 : REV.IIR_SRC_B0;
           const IIR_DEST_A = lr === 0 ? REV.IIR_DEST_A0 : REV.IIR_DEST_A1;
           const IIR_DEST_B = lr === 0 ? REV.IIR_DEST_B0 : REV.IIR_DEST_B1;
           const IIR_INPUT_A = reverbSat(

@@ -11,6 +11,7 @@
 import { SPU } from './spu.js';
 import { Libspu } from './libspu.js';
 import { Libsd, VabHdr } from './libsd.js';
+import { LayerConfig } from './layers.js';
 import {
   SYSCLK_PER_SEQ_TICK, SYSCLK_PER_SAMPLE, MASTER_CLOCK,
   BGM_VAB_SPU_ADDR, BGM_SEQ_VOL, REVERB_DEPTH_GAME, MAIN_VOLUME_GAME,
@@ -25,10 +26,12 @@ export class HwEngine {
     this.tick_n = 0;
     this.timer_sync = 0;
     this.playing = false;
-    this.layersApplied = false;
-    this.layerVolumes = null; // Uint8Array(16) or null (= authored mode)
+    this.layerConfig = new LayerConfig(0, 0x7F, false); // game layer model
     this._events = [];        // visualization events
     this.onEvents = null;     // callback(list) after each tick batch
+    // last CC7 value asserted per channel by the layer engine (to avoid
+    // spamming the visualization event stream with identical re-assertions)
+    this._lastLayerVol = new Int16Array(16).fill(-1);
 
     // visualization hooks
     this.libsd.onNoteOn = (vo, note, chan, volL, volR) => {
@@ -74,7 +77,7 @@ export class HwEngine {
     this.slot = slot;
     this.tick_n = 0;
     this.timer_sync = 0;
-    this.layersApplied = false;
+    this._lastLayerVol.fill(-1);
     return slot;
   }
 
@@ -98,13 +101,23 @@ export class HwEngine {
 
     this.libsd.midi_smf_main();
 
-    // Layer volumes (the game's BGM layer engine overrides channel volumes via
-    // SdSetMidiVol every frame; songs only author CC7 at start). Convention:
-    // apply at tick 10 (~17ms), after the song's initial CC7 events.
-    if (this.tick_n === 10 && this.layerVolumes) {
+    // Game BGM layer model (sd_call.c Sd_MidiChannelsVolumeSet, steady state):
+    // asserted every tick from tick 10 (after the song's own start CC7 events;
+    // in-game the layer engine re-asserts every game frame). Layer-0 channels
+    // are never overridden (authored CC7). Layer v channels: CC7=127/0.
+    // Visualization events are suppressed for these infrastructural writes
+    // (they are not song content); the audio path is identical to the C
+    // harness, which calls SdSetMidiVol unconditionally every tick.
+    const lc = this.layerConfig;
+    if (lc.row && !lc.authored && this.tick_n >= 10) {
+      const hook = this.libsd.onMidiInfo;
+      this.libsd.onMidiInfo = null;
       for (let ch = 0; ch < 16; ch++) {
-        this.libsd.SdSetMidiVol(0, ch, this.layerVolumes[ch]);
+        const v = lc.row[ch];
+        if (v === 0) continue;
+        this.libsd.SdSetMidiVol(0, ch, (lc.mask >> (v - 1)) & 1 ? 127 : 0);
       }
+      this.libsd.onMidiInfo = hook;
     }
 
     if (this.timer_sync >= 11) {
@@ -149,10 +162,9 @@ export class HwEngine {
 
   /** Create a fresh engine loaded with the same data (deterministic replay:
    * used for pause/resume/seek — replaying from 0 is bit-identical). */
-  restart(layerVolumes) {
+  restart(layerConfig) {
     const eng = new HwEngine();
-    const lv = layerVolumes || this.layerVolumes;
-    eng.layerVolumes = lv ? Uint8Array.from(lv) : null;
+    eng.layerConfig = layerConfig || this.layerConfig;
     eng.load(this._kdtBytes, this._vabBytes);
     eng.play();
     return eng;

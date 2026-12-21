@@ -427,7 +427,7 @@ static void process_reverb(ShSpu *spu, s16 left_in, s16 right_in, s32 *left_out,
                     ((((s32)reverb_read(spu, lr == 0 ? R_IIR_SRC_A0 : R_IIR_SRC_A1, 0) * (s16)RR(R_IIR_ALPHA)) >> 14) +
                      ((downsampled[lr] * (s16)RR(lr == 0 ? R_IN_COEF_L : R_IN_COEF_R)) >> 14)) >> 1);
                 const s16 IIR_INPUT_B = reverb_sat(
-                    ((((s32)reverb_read(spu, lr == 0 ? R_IIR_SRC_B0 : R_IIR_SRC_B1, 0) * (s16)RR(R_IIR_ALPHA)) >> 14) +
+                    ((((s32)reverb_read(spu, lr == 0 ? R_IIR_SRC_B1 : R_IIR_SRC_B0, 0) * (s16)RR(R_IIR_ALPHA)) >> 14) +
                      ((downsampled[lr] * (s16)RR(lr == 0 ? R_IN_COEF_L : R_IN_COEF_R)) >> 14)) >> 1);
                 const s16 IIR_A = reverb_sat(
                     ((((IIR_INPUT_A * (s16)RR(R_IIR_ALPHA)) >> 14) +
