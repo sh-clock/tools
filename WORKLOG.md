@@ -754,3 +754,84 @@ reverb_read/write incl. FB_A = R[MIX_DEST_A]-R[FB_SRC_A]; use IIR_COEF for IIR_I
 regenerate all goldens, re-listen (the pitch + reverb character should change
 dramatically), and re-run a REAL swanstation diff of the harness (not JS-vs-harness).
 Minor #4/#5 optional.
+
+---
+
+## 2026-12-21 — SESSION 6 (user directive): modern engine from scratch, full-track render, seek, playlist/player overhaul, Snae-Player-style UI
+
+USER DIRECTIVES (verbatim goals):
+1. Rewrite the modern audio path FROM SCRATCH; REMOVE SpessaSynth entirely.
+   Modern = same tracks (identical libsd/libspu game sequencing), modern audio
+   APIs (float path, cubic interpolation, no PS1 reverb/gauss/saturation).
+2. Export option for the FULL track (not a fixed number of seconds).
+3. Fix the MIDI graph (piano roll was time-base wrong).
+4. Working seek.
+5. Dropping .kdt + .vab must produce ONE playlist track (bug: double drop event).
+6. Playlist/playback UI overhaul: modern player features (skip, shuffle, click-to-play).
+7. Remove the "About the accuracy" section + all verbose descriptions.
+8. UI styled after minht11/local-music-pwa (Snae Player, MIT — cloned to
+   /home/z/work/ref/local-music-pwa; MD3 warm-dark tokens + Heebo).
+
+DESIGN (agreed before coding):
+- js/core/spu.js: ADDITIVE exports only (Voice, VolumeEnvelope, VolumeSweep,
+  FILTER_TABLE_POS/NEG, clamp16) — no behavior change; goldens must still pass.
+- NEW js/core/modernSpu.js: ModernSpu = drop-in SPU-alike for Libspu/Libsd.
+  VERBATIM from spu.js: ADSR envelope classes + Voice phases, counter walk +
+  block-boundary/loop/repeat-address semantics, key-status logic, register API.
+  MODERN: whole-VAG decode cache (Float32), cubic Hermite interpolation,
+  float32 mixing, no reverb network, no noise (dormant), no clamp16 saturation.
+- engine.js: base KdtEngine (game boot, tick, advanceTo, render, restart,
+  voiceState); HwEngine (SPU) + ModernEngine (ModernSpu). Events now carry
+  absolute .time (seconds). Loop-back detection (track0 mf_data_loc_0 decrease).
+- NEW js/core/fulltrack.js: renderFullTrack() — chunked+yielded render until
+  first loop-back or SEQ_END + release/reverb tail (silence or 10 s cap);
+  collects events + 30 Hz voice snapshots. Cap 480 s.
+- NEW js/audio/player.js: BufferPlayer over the pre-rendered track (instant
+  seek/scrub, pause/resume, next/prev/shuffle handled by main.js).
+- Playback = pre-render full track (progress shown), then zero-CPU buffer
+  playback. Layer/mode/authored toggles re-render (deterministic replay).
+- main.js rewritten: single drop path (fixes double-track bug), pairing by stem,
+  shuffle + repeat modes, live seek slider, compact layer panel, export panel
+  with Full-track default; About section removed.
+- visualizer.js rewritten: piano roll from authoritative event times
+  (whole-song view + playhead), voice meters from real engine snapshots.
+- SpessaSynth deleted (vendor bundle, processor, license file, modernSpessa.js).
+- Tests: NEW tests/node/modernEngine.test.mjs; goldens re-run; browser e2e
+  (drop→ONE track, play, seek, skip, shuffle, export full); VLM pixel audits;
+  3+ parallel audit agents; stress corpus.
+
+### SESSION 6 — implementation progress (all tests green at this point)
+- spu.js: ADDITIVE exports only (Voice, VolumeEnvelope, VolumeSweep, filters,
+  clamp16) — 40/40 goldens re-verified byte-identical after the change.
+- NEW js/core/modernSpu.js: ModernSpu backend (from-scratch modern path):
+  shared-verbatim ADSR/loop/counter/key-status + VAG decode cache (Float32),
+  cubic Hermite interpolation, float mixing, no PS1 reverb/gauss/saturation.
+- engine.js: base KdtEngine + HwEngine/ModernEngine; events carry absolute
+  .time; loop-back = ANY of the 32 track positions rewinding (T parks a
+  finished track at its loop point — single-track check missed it; T now ends
+  at 95.5 s instead of the 480 s cap).
+- NEW js/core/fulltrack.js: renderFullTrack (1/30 s steps; ends at first
+  loop-back or SEQ_END + release tail to silence; 30 Hz voice snapshots;
+  480 s cap; both backends normalized to ±1 Float32).
+- NEW js/audio/player.js: BufferPlayer (pre-rendered buffer; instant seek).
+- NEW js/viz/visualizer.js: piano roll from event .time (whole-song view),
+  meters from exact snapshots, spectrum from player analyser.
+- main.js/index.html/css rewritten: single window drop path (double-add bug
+  FIXED: exactly one track per pair), pairing by stem, click-to-play, seek
+  slider, shuffle + repeat off/all/one, layer/mode/authored re-render, export
+  Full track (default) / first-N; About section + verbose descriptions removed;
+  Snae-Player-style MD3 warm dark UI (Heebo vendored under fonts/, OFL noted).
+- DELETED: SpessaSynth vendor bundle+processor+license, modernSpessa.js,
+  realtimeHw.js.
+- Tests: NEW tests/node/modernEngine.test.mjs (9 groups: sanity, HW-vs-modern
+  event parity EXACT, 30 Hz voice-register parity, loop-back instants equal,
+  determinism byte-equal, fulltrack==C-golden prefix, cubic unit, synthetic
+  VAG decode unit, floatToInt16 round-trip) — ALL PASS.
+  40/40 goldens PASS. All export suites PASS.
+  Browser E2E moved to Playwright (agent-browser 0.45 dropped first async
+  evals + returned stale reads — unreliable; evidence in session log).
+  tests/browser/e2e_playwright.py: A drop→1 track, B click-play/seek/pause/
+  next/prev, C mode+layer mid-play, D rapid-next-during-render supersede,
+  E full-track WAV (dur==track dur) + first-N + MIDI, F zero errors — ALL PASS.
+- Corpus stress running: tests/node/stress_corpus.test.mjs (all 40 game songs,
+  both modes, event parity + duration sanity + no-480-cap).

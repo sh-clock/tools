@@ -37,6 +37,13 @@ export const KEYSTATUS = { SPU_OFF: 0, SPU_ON: 1, SPU_OFF_ENV_ON: 2, SPU_ON_ENV_
 function clamp16(v) { return v < -0x8000 ? -0x8000 : (v > 0x7FFF ? 0x7FFF : v); }
 function applyVolume(sample, volume) { return (sample * volume) >> 15; }
 
+// Exported for js/core/modernSpu.js (the modern float-path engine reuses the
+// VERBATIM ADSR/decode machinery — additive exports only, zero behavior change).
+export { clamp16 };
+export const ADPCM_SAMPLES_PER_BLOCK = NUM_SAMPLES_PER_ADPCM_BLOCK;
+export const ADPCM_GUARD_SAMPLES = NUM_SAMPLES_FROM_LAST_ADPCM_BLOCK;
+export { FILTER_TABLE_POS, FILTER_TABLE_NEG };
+
 // ---- ADSR table (VERBATIM from swanstation ComputeADSRTableEntries) ----
 const adsrTable = (() => {
   const t = new Array(2);
@@ -207,6 +214,7 @@ class Voice {
     }
   }
 }
+export { Voice }; // VERBATIM reuse by js/core/modernSpu.js (modern float-path engine)
 
 function getNextADSRPhase(phase) {
   switch (phase) {
@@ -217,6 +225,7 @@ function getNextADSRPhase(phase) {
   }
   return ADSRPhase.Off;
 }
+export { getNextADSRPhase, VolumeEnvelope, VolumeSweep };
 
 // ---- Noise (VERBATIM from swanstation UpdateNoise, Dr Hell waveform via pcsx-r) ----
 const NOISE_WAVE_ADD = new Uint8Array([

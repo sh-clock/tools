@@ -1,0 +1,4 @@
+Heebo by Omer E. Yosha — SIL Open Font License 1.1
+https://github.com/googlefonts/heebo
+Latin + latin-ext subsets vendored from the local-music-pwa project (MIT),
+which carries them unmodified from Google Fonts.

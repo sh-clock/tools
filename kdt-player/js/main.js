@@ -1,8 +1,14 @@
 // main.js — KDT Player application: dropzone, playlist, transport, exports, viz.
+//
+// Playback architecture (session 6): every playback is a deterministic
+// full-track offline render (js/core/fulltrack.js — until the first loop-back
+// or SEQ_END + release tail), cached, then streamed from the buffer by
+// js/audio/player.js. Seek/scrub is instant and exact; exports reuse the
+// render. HW and Modern modes share the whole pipeline (same driver; the
+// engines differ only in the synthesis backend).
 
-import { HwEngine } from './core/engine.js';
-import { RealtimeHwPlayer } from './audio/realtimeHw.js';
-import { ModernSpessaPlayer, renderModernOffline } from './audio/modernSpessa.js';
+import { renderFullTrack, floatToInt16 } from './core/fulltrack.js';
+import { BufferPlayer } from './audio/player.js';
 import { LayerConfig, detectSongSet, SONG_LAYER_CHANNELS } from './core/layers.js';
 import { Visualizer } from './viz/visualizer.js';
 import { exportMidi } from './export/midiExport.js';
@@ -10,35 +16,32 @@ import { exportSf2 } from './export/sf2Export.js';
 import { encodeFlac } from './export/flacEncoder.js';
 import { encodeMp3 } from './export/mp3Export.js';
 import { encodeWav } from './export/wav.js';
-import { SEQ_TICK_RATE } from './core/constants.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => document.querySelectorAll(s);
 
 const state = {
-  playlist: [],       // {id, name, kdt: Uint8Array, vab: Uint8Array, vabName}
+  playlist: [],       // {id, name, kdt, vab, info, duration?}
   current: -1,
   mode: 'hw',         // 'hw' | 'modern'
   volume: 0.9,
-  loop: true,
+  shuffle: false,
+  repeat: 'off',      // 'off' | 'one' | 'all'
   layerMask: 0x7F,    // layers 1..7 enabled (game max-tension state)
   authored: false,    // raw authored playback (no layer overrides)
-  currentSet: 0,      // channel-set row of the current song (0 = none/unknown)
-  player: null,       // RealtimeHwPlayer
-  modern: null,       // ModernSpessaPlayer
-  engine: null,       // HwEngine (current)
-  audioCtx: null,
+  currentSet: 0,
+  cache: null,        // {key, rendered} — the single kept render
+  gen: 0,             // generation counter (async supersede guard)
+  rendering: false,
+  ctx: null,
+  player: null,
   raf: 0,
-  playing: false,
-  _modernNotes: [],   // synthetic voice state for the modern mode viz
+  seeking: false,     // user is dragging the seek slider
 };
-
-/** LayerConfig for the current song + UI state. */
-function currentLayerConfig() {
-  return new LayerConfig(state.currentSet, state.layerMask, state.authored);
-}
+window.__state = state; // debug/introspection hook (also used by tests)
 
 let viz;
+let vizSong = null;   // rendered object currently shown by the viz
 let nextId = 1;
 
 // ---------------------------------------------------------------- utils
@@ -53,10 +56,7 @@ function kdtInfo(bytes) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset);
   const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
   if (magic === 'KDT1' || magic === 'KDT ') {
-    const size = dv.getUint32(4, true);
-    const tickdiv = dv.getUint32(8, true);
-    const tracks = dv.getUint32(12, true);
-    return { magic, size, tickdiv, tracks };
+    return { magic, size: dv.getUint32(4, true), tickdiv: dv.getUint32(8, true), tracks: dv.getUint32(12, true) };
   }
   return { magic, size: bytes.length, tickdiv: 0, tracks: 0 };
 }
@@ -71,45 +71,63 @@ function download(bytes, name, mime = 'application/octet-stream') {
 }
 
 function baseName(n) { return n.replace(/\.[^.]+$/, ''); }
-function esc(s) { return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function stem(n) { return baseName(n).toUpperCase(); }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+let toastTimer = 0;
+function toast(msg, kind = 'ok') {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast show ' + kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+function setStatus(msg) { $('#exportStatus').textContent = msg; }
 
 // ---------------------------------------------------------------- playlist
+/** ONE drop path for the whole window (the dropzone is visual only — this is
+ *  what fixed the double-add bug: the old page handled the same drop event
+ *  twice, once on #dropzone and once on window). */
 function addFiles(files) {
   const kdts = [], vabs = [];
   for (const f of files) {
     const upper = f.name.toUpperCase();
     if (upper.endsWith('.KDT')) kdts.push(f);
     else if (upper.endsWith('.VAB') || upper.endsWith('.VH') || upper.endsWith('.VB')) vabs.push(f);
+    else toast(`${f.name}: not a KDT/VAB file`, 'bad');
   }
-  // concatenate split banks (.VH header + .VB body with matching base names)
-  const vhs = vabs.filter(f => f.name.toUpperCase().endsWith('.VH'));
-  for (const vh of vhs) {
-    const base = baseName(vh.name).toUpperCase();
-    const vb = vabs.find(x => x !== vh && x.name.toUpperCase().endsWith('.VB') && baseName(x.name).toUpperCase() === base);
-    if (vb) {
-      vabs.splice(vabs.indexOf(vh), 1);
-      vabs.splice(vabs.indexOf(vb), 1);
-      vabs.push({ name: base + '.VAB', _concat: [vh, vb] });
+  // concatenate split banks (.VH header + .VB body with matching stems)
+  for (let i = vabs.length - 1; i >= 0; i--) {
+    const f = vabs[i];
+    if (!f.name.toUpperCase().endsWith('.VH')) continue;
+    const base = stem(f.name);
+    const j = vabs.findIndex(x => x !== f && x.name.toUpperCase().endsWith('.VB') && stem(x.name) === base);
+    if (j >= 0) {
+      const vb = vabs[j];
+      vabs.splice(Math.max(i, j), 1);
+      vabs.splice(Math.min(i, j), 1);
+      vabs.push({ name: base + '.VAB', _concat: [f, vb] });
     }
   }
-  // pair by same base name first; leftover KDTs/VABs pair in drop order
+  // pair by stem first; leftovers pair in drop order
   const items = [];
   const usedVab = new Set();
   for (const k of kdts) {
-    const base = baseName(k.name).toUpperCase();
-    let v = vabs.find(x => !usedVab.has(x) && baseName(x.name).toUpperCase() === base);
+    const base = stem(k.name);
+    let v = vabs.find(x => !usedVab.has(x) && stem(x.name) === base);
     if (v) usedVab.add(v);
     items.push({ kdt: k, vab: v });
   }
-  const leftoverVabs = vabs.filter(x => !usedVab.has(x));
-  for (const item of items) {
-    if (!item.vab && leftoverVabs.length) item.vab = leftoverVabs.shift();
+  const leftover = vabs.filter(x => !usedVab.has(x));
+  for (const it of items) {
+    if (!it.vab && leftover.length) it.vab = leftover.shift();
   }
-  for (const v of leftoverVabs) {
+  for (const v of leftover) {
     if (!kdts.length) items.push({ kdt: null, vab: v });
   }
-  let added = 0;
+
   (async () => {
+    let added = 0, skipped = 0;
     for (const it of items) {
       const kdtBytes = it.kdt ? new Uint8Array(await it.kdt.arrayBuffer()) : null;
       let vabBytes = null;
@@ -121,87 +139,82 @@ function addFiles(files) {
           vabBytes.set(a); vabBytes.set(b, a.length);
         } else vabBytes = new Uint8Array(await it.vab.arrayBuffer());
       }
-      if (!kdtBytes && !vabBytes) continue;
+      if (!kdtBytes || !vabBytes) { skipped++; continue; }
       // validate
-      if (kdtBytes) {
-        const m = String.fromCharCode(kdtBytes[0], kdtBytes[1], kdtBytes[2], kdtBytes[3]);
-        if (m !== 'KDT1' && m !== 'KDT ') {
-          toast(`${it.kdt.name}: not a KDT file (magic "${m}")`, 'bad');
-          continue;
-        }
-        if (kdtBytes.length < 0x10) {
-          toast(`${it.kdt.name}: KDT file too small (${kdtBytes.length} bytes)`, 'bad');
-          continue;
-        }
-        const dvv = new DataView(kdtBytes.buffer, kdtBytes.byteOffset);
-        const tracks = dvv.getUint32(12, true);
-        if (tracks > 32) {
-          toast(`${it.kdt.name}: invalid track count ${tracks} (max 32)`, 'bad');
-          continue;
-        }
-      }
-      if (vabBytes && vabBytes[0] !== 0x70) {
-        toast(`${it.vab.name}: not a VAB file`, 'bad');
-        continue;
-      }
-      if (!kdtBytes || !vabBytes) {
-        toast(`Need both a .KDT and a .VAB (${it.kdt ? it.kdt.name : it.vab.name} has no pair)`, 'bad');
-        continue;
-      }
+      const m = String.fromCharCode(kdtBytes[0], kdtBytes[1], kdtBytes[2], kdtBytes[3]);
+      if (m !== 'KDT1' && m !== 'KDT ') { toast(`${it.kdt.name}: not a KDT file`, 'bad'); skipped++; continue; }
+      if (kdtBytes.length < 0x10) { toast(`${it.kdt.name}: KDT too small`, 'bad'); skipped++; continue; }
+      const tracks = new DataView(kdtBytes.buffer, kdtBytes.byteOffset).getUint32(12, true);
+      if (tracks > 32) { toast(`${it.kdt.name}: invalid track count ${tracks}`, 'bad'); skipped++; continue; }
+      if (vabBytes[0] !== 0x70) { toast(`${it.vab.name}: not a VAB file`, 'bad'); skipped++; continue; }
       state.playlist.push({
         id: nextId++,
         name: baseName(it.kdt.name),
         kdt: kdtBytes, vab: vabBytes,
         info: kdtInfo(kdtBytes),
+        duration: 0,
       });
       added++;
     }
     if (added) {
       renderPlaylist();
-      toast(`Added ${added} track${added > 1 ? 's' : ''}`, 'ok');
+      toast(added > 1 ? `Added ${added} tracks` : 'Added 1 track');
       if (state.current < 0) select(0);
     }
+    if (skipped && !added) toast('Need a .KDT + .VAB pair', 'bad');
   })();
 }
 
 function removeItem(id) {
   const i = state.playlist.findIndex(t => t.id === id);
   if (i < 0) return;
+  if (i === state.current) state.cache = null;   // the cached render belongs to this track
   state.playlist.splice(i, 1);
   if (state.current === i) {
     stopPlayback();
     state.current = state.playlist.length ? Math.min(i, state.playlist.length - 1) : -1;
     if (state.current >= 0) select(state.current);
+  } else if (state.current > i) {
+    state.current--;
   }
-  else if (state.current > i) state.current--;
   renderPlaylist();
+}
+
+function trackRowClass(i) {
+  let cls = 'track';
+  if (i === state.current) cls += ' active';
+  if (i === state.current && state.player && state.player.playing) cls += ' playing';
+  return cls;
 }
 
 function renderPlaylist() {
   const el = $('#playlist');
+  $('#plCount').textContent = state.playlist.length ? `${state.playlist.length}` : '';
   if (!state.playlist.length) {
-    el.innerHTML = '<div class="empty">Drop .KDT + .VAB pairs here</div>';
+    el.innerHTML = '<div class="empty">Drop .KDT + .VAB pairs</div>';
     return;
   }
   el.innerHTML = '';
   state.playlist.forEach((t, i) => {
     const row = document.createElement('div');
-    row.className = 'track' + (i === state.current ? ' active' : '');
-    row.draggable = true;
+    row.className = trackRowClass(i);
     row.dataset.id = t.id;
     row.innerHTML = `
       <span class="tnum">${i + 1}</span>
-      <span class="tname" title="${esc(t.name)}.KDT + .VAB — ${t.info.tracks} tracks, tickdiv ${t.info.tickdiv}">${esc(t.name)}</span>
-      <span class="tmeta">${t.info.tracks}tr</span>
+      <span class="tname" title="${esc(t.name)}.KDT + .VAB">${esc(t.name)}</span>
+      <span class="eq"><i></i><i></i><i></i></span>
+      <span class="tmeta">${t.duration ? fmtTime(t.duration) : ''}</span>
       <button class="tdel" title="remove">✕</button>`;
     row.addEventListener('click', (e) => {
       if (e.target.classList.contains('tdel')) { removeItem(t.id); return; }
       select(i);
+      playFrom(0);          // modern player behavior: click plays
     });
     row.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', String(t.id)));
     row.addEventListener('dragover', (e) => e.preventDefault());
     row.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       const dragId = parseInt(e.dataTransfer.getData('text/plain'));
       const from = state.playlist.findIndex(x => x.id === dragId);
       const to = state.playlist.findIndex(x => x.id === t.id);
@@ -209,6 +222,8 @@ function renderPlaylist() {
         const [m] = state.playlist.splice(from, 1);
         state.playlist.splice(to, 0, m);
         if (state.current === from) state.current = to;
+        else if (from < state.current && to >= state.current) state.current--;
+        else if (from > state.current && to <= state.current) state.current++;
         renderPlaylist();
       }
     });
@@ -218,172 +233,210 @@ function renderPlaylist() {
 
 // ---------------------------------------------------------------- playback
 function ensureAudio() {
-  if (!state.audioCtx) {
-    state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    state.player = new RealtimeHwPlayer(state.audioCtx);
-    state.player.onended = () => { if (state.loop) next(); else updateTransport(); };
+  if (!state.ctx) {
+    state.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    state.player = new BufferPlayer(state.ctx);
+    state.player.setVolume(state.volume);
+    state.player.onended = () => {
+      if (state.repeat === 'one') { playFrom(0); return; }
+      if (state.repeat === 'all') { next(true); return; }
+      if (state.current < state.playlist.length - 1) next(true);
+      else { updateTransport(); renderPlaylist(); }
+    };
+    viz.attachAnalyser(state.player.analyser);
   }
-  if (state.audioCtx.state === 'suspended') state.audioCtx.resume();
-  return state.audioCtx;
+  if (state.ctx.state === 'suspended') state.ctx.resume();
+  return state.ctx;
+}
+
+function currentLayerConfig() {
+  return new LayerConfig(state.currentSet, state.layerMask, state.authored);
+}
+
+function renderKey() {
+  const t = state.playlist[state.current];
+  if (!t) return null;
+  return `${state.mode}|${state.authored ? 1 : 0}|${state.layerMask}|${t.id}`;
+}
+
+/** Per-row render progress text (kept out of the DOM rebuild loop). */
+function setRowStatus(i, text) {
+  const row = $(`#playlist .track[data-id="${state.playlist[i]?.id}"]`);
+  if (!row) return;
+  const meta = row.querySelector('.tmeta');
+  if (meta) meta.textContent = text;
+}
+
+/** Render the current track fully (deterministic); caches the result.
+ *  Supersede-safe: a newer playFrom (gen++) makes this render's result a
+ *  no-op; the `rendering` flag belongs to the latest generation only. */
+async function ensureRendered(label = '') {
+  const t = state.playlist[state.current];
+  if (!t) throw new Error('no track');
+  const key = renderKey();
+  if (state.cache && state.cache.key === key) return state.cache.rendered;
+  const gen = state.gen;
+  state.rendering = true;
+  state.renderingGen = gen;
+  updateTransport();
+  const i = state.current;
+  setStatus(`${label}rendering…`);
+  setRowStatus(i, '…');
+  const rendered = await renderFullTrack({
+    kdt: t.kdt, vab: t.vab,
+    layerConfig: currentLayerConfig(),
+    mode: state.mode,
+    onProgress: (p) => {
+      if (state.gen !== gen) return;
+      setRowStatus(i, p.phase === 'tail' ? 'tail…' : fmtTime(p.seconds));
+      setStatus(`${label}${p.phase === 'tail' ? 'release tail…' : 'rendering ' + fmtTime(p.seconds)}`);
+    },
+    onYield: () => new Promise(r => setTimeout(r, 0)),
+  });
+  if (state.gen !== gen) {
+    // superseded: the latest generation owns the `rendering` flag; if it is
+    // still us (e.g. a plain stop), clear it
+    if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
+    return rendered;
+  }
+  state.cache = { key, rendered };
+  t.duration = rendered.duration;
+  setRowStatus(i, fmtTime(rendered.duration));
+  if (state.renderingGen === gen) state.rendering = false;
+  updateTransport();
+  return rendered;
+}
+
+/** Play the current track from `sec`. Safe to call while another render is
+ *  in flight — the newer call supersedes (gen counter). */
+async function playFrom(sec) {
+  if (state.current < 0) return;
+  ensureAudio();
+  const gen = ++state.gen;
+  stopSourcesOnly();
+  try {
+    const rendered = await ensureRendered();
+    if (state.gen !== gen) return;
+    if (vizSong !== rendered) {
+      viz.setSong(rendered);
+      vizSong = rendered;
+    }
+    state.player.load(rendered);
+    state.player.setVolume(state.volume);
+    state.player.play(sec || 0);
+    $('#seek').disabled = false;
+    $('#timeTotal').textContent = fmtTime(rendered.duration);
+    $('#seek').max = 1000;
+    setStatus('ready');
+    updateTransport();
+    renderPlaylist();
+    startRaf();
+  } catch (e) {
+    console.error(e);
+    toast('Playback failed: ' + (e && e.message ? e.message : e), 'bad');
+    if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
+  }
+}
+
+function stopSourcesOnly() {
+  if (state.player) state.player.stop();
+}
+
+function stopPlayback() {
+  state.gen++;
+  if (state.player) state.player.stop();
+  state.rendering = false;   // a stopped session unsticks the UI immediately
+  cancelAnimationFrame(state.raf);
+  updateTransport();
+  renderPlaylist();
+}
+
+function pickNextIndex() {
+  const n = state.playlist.length;
+  if (n <= 1) return state.current;
+  if (state.shuffle) {
+    let i;
+    do { i = Math.floor(Math.random() * n); } while (i === state.current);
+    return i;
+  }
+  return (state.current + 1) % n;
+}
+
+function next(auto = false) {
+  if (!state.playlist.length) return;
+  if (!auto && state.repeat === 'one') { /* manual next always advances */ }
+  const i = pickNextIndex();
+  select(i);
+  playFrom(0);
+}
+
+function prev() {
+  if (!state.playlist.length) return;
+  if (state.player && state.player.positionSeconds > 3) {
+    state.player.seek(0);   // standard player behavior: prev restarts if deep in the track
+    return;
+  }
+  const n = state.playlist.length;
+  select((state.current - 1 + n) % n);
+  playFrom(0);
 }
 
 function select(i) {
   if (i < 0 || i >= state.playlist.length) return;
-  stopPlayback();
+  if (i !== state.current) stopSourcesOnly();
   state.current = i;
-  renderPlaylist();
   const t = state.playlist[i];
   state.currentSet = detectSongSet(t.name);
   $('#trackTitle').textContent = t.name;
-  $('#trackMeta').textContent = `${t.info.magic} · ${t.info.tracks} tracks · tickdiv ${t.info.tickdiv} · ${(t.vab.length / 1024).toFixed(0)} KB VAB`;
+  $('#trackMeta').textContent = `${t.info.tracks} tracks · tickdiv ${t.info.tickdiv} · ${(t.vab.length / 1024).toFixed(0)} KB VAB`;
   buildLayerPanel();
+  renderPlaylist();
   updateTransport();
 }
 
-function buildEngine() {
-  const t = state.playlist[state.current];
-  const eng = new HwEngine();
-  eng.layerConfig = currentLayerConfig();
-  eng.load(t.kdt, t.vab);
-  eng.play();
-  return eng;
-}
-
-function play() {
-  if (state.current < 0) return;
-  const ctx = ensureAudio();
-  stopPlayback();
-  const t = state.playlist[state.current];
-
-  try {
-  if (state.mode === 'hw') {
-    state.engine = buildEngine();
-    state.engine.onEvents = (evs) => viz.pushEvents(evs, state.player.positionSeconds);
-    state.player.setVolume(state.volume);
-    state.player.start(state.engine, 0);
-    viz.attachAnalyser(state.player.analyser);
-    state.playing = true;
-    updateTransport();
-    startRaf();
-  } else {
-    setStatus('loading modern engine…');
-    const mod = new ModernSpessaPlayer(ctx);
-    mod.onNoteOn = (ch, note, vel) => {
-      viz.pushEvents([{ t: 'on', vo: -1, note, chan: ch & 0xF, vel }], mod.positionSeconds);
-      state._modernNotes.push({ chan: ch & 0xF, note, at: performance.now() });
-    };
-    mod.onNoteOff = (ch, note) => {
-      viz.pushEvents([{ t: 'off', chan: ch & 0xF, note }], mod.positionSeconds);
-    };
-    mod.onEnded = () => { if (state.loop) next(); else updateTransport(); };
-    mod.load(t.kdt, t.vab, t.name, currentLayerConfig()).then(() => {
-      if (state.modern !== mod) return; // superseded while loading
-      mod.setVolume(state.volume);
-      mod.play();
-      state.playing = true;
-      updateTransport();
-      startRaf();
-      setStatus('ready');
-    }).catch(e => {
-      console.error(e);
-      toast('Modern engine failed: ' + (e && e.message ? e.message : e), 'bad');
-      stopPlayback();
-    });
-    state.modern = mod;
-    viz.attachAnalyser(mod.analyser);
-  }
-  } catch (e) {
-    console.error(e);
-    toast('Playback failed: ' + (e && e.message ? e.message : e), 'bad');
-    stopPlayback();
-  }
-}
-
-function pause() {
-  if (state.mode === 'hw' && state.player) state.player.pause();
-  if (state.mode === 'modern' && state.modern) state.modern.pause();
-  state.playing = false;
-  updateTransport();
-}
-
-function resume() {
-  if (state.mode === 'hw' && state.player && state.player.engine && state.player._pausePos) {
-    const eng = state.player.resume(currentLayerConfig());
-    if (eng) {
-      eng.onEvents = (evs) => viz.pushEvents(evs, state.player.positionSeconds);
-      state.engine = eng; // re-sync: resume created a fresh engine
-    }
-    state.playing = true;
-  } else if (state.mode === 'modern' && state.modern) {
-    state.modern.play();
-    state.playing = true;
-  } else play();
-  updateTransport();
-  startRaf();
-}
-
-function stopPlayback() {
-  if (state.player) state.player.stop();
-  if (state.modern) { state.modern.destroy(); state.modern = null; }
-  state.playing = false;
-  state.engine = null;
-  state._modernNotes.length = 0;
-  cancelAnimationFrame(state.raf);
-  updateTransport();
-}
-
-function next() {
-  if (!state.playlist.length) return;
-  select((state.current + 1) % state.playlist.length);
-  play();
-}
-function prev() {
-  if (!state.playlist.length) return;
-  select((state.current - 1 + state.playlist.length) % state.playlist.length);
-  play();
-}
-
+// ---------------------------------------------------------------- transport
 function updateTransport() {
-  // single visible action button: Play when idle, Pause when playing
-  $('#btnPlay').style.display = state.playing ? 'none' : '';
-  $('#btnPause').style.display = state.playing ? '' : 'none';
-  $('#btnPlay').disabled = state.current < 0;
-  $('#btnPause').textContent = '❚❚';
-  if (!state.playing) $('#posBar').style.width = '0%';
+  const playing = state.player && state.player.playing;
+  const btn = $('#btnPlay');
+  btn.textContent = state.rendering ? '…' : (playing ? '❚❚' : '▶');
+  btn.disabled = state.current < 0 || state.rendering;
+  $('#btnNext').disabled = $('#btnPrev').disabled = state.playlist.length === 0 || state.rendering;
+  const rep = { off: '↻', one: '↻¹', all: '↻∞' }[state.repeat];
+  $('#btnRepeat').textContent = rep;
+  $('#btnRepeat').setAttribute('aria-pressed', state.repeat !== 'off' ? 'true' : 'false');
+  $('#btnRepeat').title = `repeat: ${state.repeat}`;
+  $('#btnShuffle').setAttribute('aria-pressed', state.shuffle ? 'true' : 'false');
+}
+
+function togglePlayPause() {
+  if (state.rendering) return;
+  if (state.player && state.player.playing) {
+    state.player.pause();
+    updateTransport();
+    renderPlaylist();
+    return;
+  }
+  if (state.player && state.player.buffer && state.player._pausePos > 0) {
+    state.player.play();          // resume from the paused position
+    updateTransport();
+    renderPlaylist();
+    startRaf();
+    return;
+  }
+  playFrom(0);
 }
 
 // ---------------------------------------------------------------- render loop
 function startRaf() {
   cancelAnimationFrame(state.raf);
   const tick = () => {
-    if (!state.playing) return;
-    let nowSec = 0;
-    if (state.mode === 'hw' && state.player) {
-      nowSec = state.player.positionSeconds;
-      if (state.engine) {
-        viz.voiceState = state.engine.voiceState();
-        const ev = state.engine._events;
-        if (ev.length) viz.pushEvents(ev, nowSec);
-      }
-    } else if (state.mode === 'modern' && state.modern) {
-      nowSec = state.modern.positionSeconds;
-      // synthetic voice state from the note-on hooks (visual approximation:
-      // each active note counts as one voice with a decaying meter)
-      const now = performance.now();
-      while (state._modernNotes.length && now - state._modernNotes[0].at > 900)
-        state._modernNotes.shift();
-      const vs = [];
-      for (let i = 0; i < 24; i++) vs.push({ on: false, env: 0 });
-      for (let i = 0; i < state._modernNotes.length && i < 24; i++) {
-        const n = state._modernNotes[i];
-        const age = (now - n.at) / 900;
-        vs[i] = { on: true, env: Math.round(32767 * (1 - age)), note: n.note, chan: n.chan, lvol: 16000, rvol: 16000, prog: 0 };
-      }
-      viz.voiceState = vs;
+    if (!state.player || !state.player.buffer) return;
+    const pos = state.player.positionSeconds;
+    $('#timeNow').textContent = fmtTime(pos);
+    if (!state.seeking && state.player.duration > 0) {
+      $('#seek').value = Math.round(Math.min(1, pos / state.player.duration) * 1000);
     }
-    $('#timeNow').textContent = fmtTime(nowSec);
-    $('#posBar').style.width = ((nowSec % 30) / 30 * 100).toFixed(1) + '%';
-    viz.render(nowSec);
+    viz.render(pos);
     state.raf = requestAnimationFrame(tick);
   };
   state.raf = requestAnimationFrame(tick);
@@ -399,7 +452,6 @@ function buildLayerPanel() {
     return;
   }
   const row = SONG_LAYER_CHANNELS[set];
-  // group channels per layer value
   const byLayer = new Map();
   for (let ch = 0; ch < 16; ch++) {
     const v = row[ch];
@@ -407,18 +459,12 @@ function buildLayerPanel() {
     byLayer.get(v).push(ch);
   }
   const hasLayers = [...byLayer.keys()].some(v => v !== 0);
-  // base row: always-on channels (authored volumes, never overridden)
   const base = byLayer.get(0) || [];
   const bdiv = document.createElement('div');
   bdiv.className = 'layerrow base';
-  if (hasLayers) {
-    bdiv.innerHTML = `<span class="laychk">Base</span>
-      <span class="laydesc">always on · authored volumes</span>
-      <span class="laych">${base.map(c => 'ch' + c).join(' ')}</span>`;
-  } else {
-    bdiv.innerHTML = `<span class="laychk">No layers</span>
-      <span class="laydesc">this song plays every channel at its authored volume, exactly as the game does</span>`;
-  }
+  bdiv.innerHTML = hasLayers
+    ? `<span class="laychk">Base</span><span class="laych">${base.map(c => 'ch' + c).join(' ')}</span>`
+    : `<span class="laychk">None</span><span class="laych">this song plays every channel at its authored volume</span>`;
   el.appendChild(bdiv);
   for (let v = 1; v <= 7; v++) {
     const chs = byLayer.get(v);
@@ -437,23 +483,20 @@ function buildLayerPanel() {
     inp.addEventListener('change', () => {
       if (inp.checked) state.layerMask |= (1 << (v - 1));
       else state.layerMask &= ~(1 << (v - 1));
-      applyLayersLive();
+      rerenderIfLoaded();
     });
   });
 }
 
-/** Layer toggles mid-playback: the HW engine re-asserts every sequencer tick
- *  from tick 10 (engine.js per-tick assert) — it reads engine.layerConfig, so
- *  refresh the snapshot here and the new mask applies from the next tick (the
- *  in-game layer engine does exactly this per game frame). The modern engine
- *  bakes layers into the MIDI — restart it if playing. */
-function applyLayersLive() {
-  if (state.authored) return;
-  if (state.mode === 'hw' && state.engine) {
-    state.engine.layerConfig = currentLayerConfig();
-    return;
-  }
-  if (state.mode === 'modern' && state.modern) play(); // rebuild MIDI with new mask
+/** Layer/authored/mode changes re-render (deterministic replay) and continue
+ *  from the current position when something is loaded. */
+function rerenderIfLoaded() {
+  if (!state.player || !state.player.buffer) return;
+  const pos = state.player.positionSeconds;
+  const wasPlaying = state.player.playing;
+  state.cache = null;              // force a fresh render with the new settings
+  if (wasPlaying) playFrom(Math.min(pos, state.playlist[state.current].duration || 0));
+  else { select(state.current); }
 }
 
 // ---------------------------------------------------------------- exports
@@ -461,65 +504,47 @@ async function doExport() {
   if (state.current < 0) { toast('Load a track first', 'bad'); return; }
   const t = state.playlist[state.current];
   const fmt = $('#expFormat').value;
-  const dur = Math.max(1, Math.min(600, parseFloat($('#expDur').value) || 30));
   const quality = $('#expQuality').value;
+  const scope = $('#expScope').value;
   const lc = currentLayerConfig();
   try {
     setStatus('exporting…');
-    await new Promise(r => setTimeout(r, 30)); // let the UI paint
+    await new Promise(r => setTimeout(r, 30));
     if (fmt === 'mid') {
       const bytes = exportMidi(t.kdt, { tempoMode: $('#expTempoMode').value, layerConfig: lc });
       download(bytes, `${t.name}.mid`, 'audio/midi');
       setStatus(`exported ${t.name}.mid (${(bytes.length / 1024).toFixed(1)} KB)`);
-    } else if (fmt === 'sf2') {
+      return;
+    }
+    if (fmt === 'sf2') {
       const bytes = exportSf2(t.vab, { name: t.name });
       download(bytes, `${t.name}.sf2`, 'audio/soundfont');
       setStatus(`exported ${t.name}.sf2 (${(bytes.length / 1024).toFixed(0)} KB)`);
-    } else {
-      // render through the CURRENT engine, chunked + awaited so the UI stays
-      // responsive and progress paints.
-      let pcm;
-      if (state.mode === 'modern') {
-        const r = await renderModernOffline(t.kdt, t.vab, lc, dur, (p) => {
-          setStatus(`rendering (modern)… ${(p * 100).toFixed(0)}%`);
-        }, t.name, async () => {
-          // yield to the event loop so the status paints (every ~0.5 s of audio)
-          await new Promise(res => setTimeout(res, 0));
-        });
-        pcm = r.pcm;
-      } else {
-        const eng = new HwEngine();
-        eng.layerConfig = lc;
-        eng.load(t.kdt, t.vab);
-        eng.play();
-        const endClock = Math.floor(dur * 33868800);
-        let clock = 0;
-        const chunks = [];
-        const CHUNK = Math.floor(33868800 / 2); // 0.5 s of audio per await
-        while (clock < endClock && eng.playing) {
-          clock = Math.min(clock + CHUNK, endClock);
-          eng.advanceTo(clock);
-          chunks.push(eng.spu.takeOutput());
-          setStatus(`rendering… ${((clock / endClock) * 100).toFixed(0)}%`);
-          await new Promise(r => setTimeout(r, 0));
-        }
-        let total = 0;
-        for (const c of chunks) total += c.length;
-        pcm = new Int16Array(total);
-        let off = 0;
-        for (const c of chunks) { pcm.set(c, off); off += c.length; }
-      }
-      let bytes, ext, mime;
-      if (fmt === 'wav') {
-        bytes = encodeWav(pcm, 44100, 2, parseInt(quality)); ext = 'wav'; mime = 'audio/wav';
-      } else if (fmt === 'flac') {
-        bytes = encodeFlac(pcm, 44100, 2, { compression: parseInt(quality) }); ext = 'flac'; mime = 'audio/flac';
-      } else if (fmt === 'mp3') {
-        bytes = encodeMp3(pcm, 44100, 2, { bitrate: parseInt(quality) }); ext = 'mp3'; mime = 'audio/mpeg';
-      }
-      download(bytes, `${t.name}.${ext}`, mime);
-      setStatus(`exported ${t.name}.${ext} (${(bytes.length / 1024).toFixed(0)} KB, ${fmtTime(dur)}, ${state.mode} engine)`);
+      return;
     }
+    // audio formats: reuse/produce the full-track render, then slice
+    const gen = state.gen;
+    const rendered = await ensureRendered('export: ');
+    if (state.gen !== gen && state.rendering) return;  // superseded mid-export
+    let pcmF = rendered.pcm;
+    let secs = rendered.duration;
+    if (scope === 'first') {
+      const n = Math.max(1, Math.min(600, parseFloat($('#expDur').value) || 60));
+      const frames = Math.min(Math.round(n * 44100), pcmF.length >> 1);
+      pcmF = pcmF.subarray(0, frames * 2);
+      secs = frames / 44100;
+    }
+    const pcm = floatToInt16(pcmF);
+    let bytes, ext, mime;
+    if (fmt === 'wav') {
+      bytes = encodeWav(pcm, 44100, 2, parseInt(quality)); ext = 'wav'; mime = 'audio/wav';
+    } else if (fmt === 'flac') {
+      bytes = encodeFlac(pcm, 44100, 2, { compression: parseInt(quality) }); ext = 'flac'; mime = 'audio/flac';
+    } else {
+      bytes = encodeMp3(pcm, 44100, 2, { bitrate: parseInt(quality) }); ext = 'mp3'; mime = 'audio/mpeg';
+    }
+    download(bytes, `${t.name}.${ext}`, mime);
+    setStatus(`exported ${t.name}.${ext} (${(bytes.length / 1024).toFixed(0)} KB, ${fmtTime(secs)}, ${state.mode})`);
   } catch (e) {
     console.error(e);
     toast('Export failed: ' + e.message, 'bad');
@@ -527,38 +552,29 @@ async function doExport() {
   }
 }
 
-// ---------------------------------------------------------------- misc UI
-let toastTimer = 0;
-function toast(msg, kind = 'ok') {
-  const el = $('#toast');
-  el.textContent = msg;
-  el.className = 'toast show ' + kind;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
-}
-function setStatus(msg) { $('#exportStatus').textContent = msg; }
-
 function updateQualityOptions() {
   const fmt = $('#expFormat').value;
   const q = $('#expQuality');
   const t = $('#expTempoMode');
+  const audio = fmt === 'wav' || fmt === 'flac' || fmt === 'mp3';
+  $('#expScope').parentElement.style.display = audio ? '' : 'none';
+  $('#expDurWrap').hidden = !(audio && $('#expScope').value === 'first');
   if (fmt === 'wav') {
     q.innerHTML = '<option value="16">16-bit</option><option value="24">24-bit</option>';
-    t.style.display = 'none';
+    t.hidden = true;
   } else if (fmt === 'flac') {
-    q.innerHTML = Array.from({length: 9}, (_, i) => `<option value="${i}" ${i===5?'selected':''}>Level ${i}</option>`).join('');
-    t.style.display = 'none';
+    q.innerHTML = Array.from({ length: 9 }, (_, i) => `<option value="${i}" ${i === 5 ? 'selected' : ''}>Level ${i}</option>`).join('');
+    t.hidden = true;
   } else if (fmt === 'mp3') {
-    q.innerHTML = [96, 128, 160, 192, 256, 320].map(b => `<option value="${b}" ${b===192?'selected':''}>${b} kbps</option>`).join('');
-    t.style.display = 'none';
+    q.innerHTML = [96, 128, 160, 192, 256, 320].map(b => `<option value="${b}" ${b === 192 ? 'selected' : ''}>${b} kbps</option>`).join('');
+    t.hidden = true;
   } else {
     q.innerHTML = '';
-    t.style.display = fmt === 'mid' ? 'inline-block' : 'none';
+    t.hidden = fmt !== 'mid';
   }
 }
 
 // ---------------------------------------------------------------- init
-window.__state = state; // debug/introspection hook
 window.addEventListener('DOMContentLoaded', () => {
   viz = new Visualizer($('#vizRoll'), $('#vizVoices'), $('#vizSpec'));
   window.__viz = viz;
@@ -567,65 +583,82 @@ window.addEventListener('DOMContentLoaded', () => {
   const dz = $('#dropzone');
   ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('over'); }));
   ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('over'); }));
-  dz.addEventListener('drop', e => addFiles(e.dataTransfer.files));
+  // NOTE: no drop handler here — the single window-level handler below is the
+  // ONLY add path (the dropzone click still opens the browser).
   dz.addEventListener('click', () => $('#fileInput').click());
-  $('#fileInput').addEventListener('change', e => addFiles(e.target.files));
+  dz.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') $('#fileInput').click(); });
+  $('#fileInput').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
 
-  // whole-window drop
+  // whole-window drop: the single drop path for files (playlist reordering uses
+  // its own row-level handlers with stopPropagation).
   window.addEventListener('dragover', e => e.preventDefault());
-  window.addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
-
-  $('#btnPlay').addEventListener('click', () => {
-    if (state.playing) return;
-    // resume if a session is paused (HW: pause position set; modern: player exists)
-    const hwPaused = state.player && state.player._pausePos > 0;
-    const modernPaused = state.mode === 'modern' && state.modern;
-    if (hwPaused || modernPaused) resume();
-    else play();
+  window.addEventListener('drop', e => {
+    e.preventDefault();
+    if (e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
   });
-  $('#btnPause').addEventListener('click', () => state.playing ? pause() : resume());
-  $('#btnStop').addEventListener('click', stopPlayback);
+
+  $('#btnPlay').addEventListener('click', togglePlayPause);
+  $('#btnStop')?.addEventListener('click', () => stopPlayback());
   $('#btnPrev').addEventListener('click', prev);
-  $('#btnNext').addEventListener('click', next);
+  $('#btnNext').addEventListener('click', () => next(false));
+
+  $('#btnShuffle').addEventListener('click', () => {
+    state.shuffle = !state.shuffle;
+    updateTransport();
+  });
+  $('#btnRepeat').addEventListener('click', () => {
+    state.repeat = state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off';
+    updateTransport();
+  });
+
+  $('#seek').addEventListener('pointerdown', () => { state.seeking = true; });
+  $('#seek').addEventListener('pointerup', () => { state.seeking = false; });
+  let seekTimer = 0;
+  $('#seek').addEventListener('input', (e) => {
+    if (!state.player || !state.player.buffer || state.player.duration <= 0) return;
+    const target = (parseInt(e.target.value, 10) / 1000) * state.player.duration;
+    clearTimeout(seekTimer);
+    seekTimer = setTimeout(() => { state.player.seek(target); }, 120);
+  });
 
   $$('#modeHw, #modeModern').forEach(b => b.addEventListener('click', () => {
+    const m = b.id === 'modeHw' ? 'hw' : 'modern';
+    if (state.mode === m) return;
     $$('#modeHw, #modeModern').forEach(x => x.classList.remove('active'));
     b.classList.add('active');
-    state.mode = b.id === 'modeHw' ? 'hw' : 'modern';
-    $('#modeNote').textContent = state.mode === 'hw'
-      ? 'byte-identical PS1 SPU emulation (verified vs the game driver)'
-      : 'SpessaSynth SF2 synthesis — modern signal path, game timing, dynamics & layer mix';
-    if (state.playing) play(); // restart in the new mode
+    state.mode = m;
+    if (state.player && state.player.buffer) rerenderIfLoaded();
+    else updateTransport();
   }));
 
   $('#volMaster').addEventListener('input', e => {
-    state.volume = parseInt(e.target.value) / 100;
+    state.volume = parseInt(e.target.value, 10) / 100;
     if (state.player) state.player.setVolume(state.volume);
-    if (state.modern) state.modern.setVolume(state.volume);
   });
 
-  $('#chkLoop').addEventListener('change', e => state.loop = e.target.checked);
   $('#chkAuthored').addEventListener('change', e => {
     state.authored = e.target.checked;
     buildLayerPanel();
-    toast(state.authored
-      ? 'Authored (raw) mode: only the KDT\'s own volume data — some songs start silent, exactly as authored'
-      : 'Game layer mode: per-song layer map at game steady state (all layers on)', 'ok');
-    if (state.playing) play(); // restart with the new mode
+    if (state.player && state.player.buffer) rerenderIfLoaded();
   });
 
   $('#expFormat').addEventListener('change', updateQualityOptions);
+  $('#expScope').addEventListener('change', updateQualityOptions);
   updateQualityOptions();
   $('#btnExport').addEventListener('click', doExport);
 
-  $('#vizVoices').title = '24 SPU voices';
   document.addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT') return;
-    if (e.code === 'Space') { e.preventDefault(); state.playing ? pause() : resume(); }
-    if (e.code === 'ArrowRight' && e.shiftKey) next();
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (e.code === 'Space') { e.preventDefault(); togglePlayPause(); }
+    if (e.code === 'ArrowRight' && !e.shiftKey && state.player && state.player.buffer)
+      state.player.seek(Math.min(state.player.duration, state.player.positionSeconds + 5));
+    if (e.code === 'ArrowLeft' && !e.shiftKey && state.player && state.player.buffer)
+      state.player.seek(Math.max(0, state.player.positionSeconds - 5));
+    if (e.code === 'ArrowRight' && e.shiftKey) next(false);
     if (e.code === 'ArrowLeft' && e.shiftKey) prev();
   });
 
   renderPlaylist();
-  setStatus('ready — drop KDT + VAB files to begin');
+  updateTransport();
+  setStatus('ready — drop KDT + VAB files');
 });

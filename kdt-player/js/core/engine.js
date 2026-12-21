@@ -1,14 +1,26 @@
-// engine.js — Hardware-accurate (byte-identical) KDT playback engine.
-// Port of the C reference harness main.c driver: replicates the retail game's BGM
-// startup sequence and drives the RCNT2 timeline (577.8704 Hz sequencer ticks,
-// midi_vsync every 12 ticks) against the SPU at 44100 Hz.
+// engine.js — KDT playback engines.
+//
+// Hardware-accurate (byte-identical) path: HwEngine = game driver (libsd.js,
+// verbatim port of the Silent Hill decompilation) on the SPU emulation
+// (spu.js, verbatim swanstation port), replicating the retail game's BGM
+// startup sequence and the RCNT2 timeline (577.8704 Hz sequencer ticks,
+// midi_vsync every 12 ticks) against 44100 Hz output.
+//
+// Modern path: ModernEngine = the SAME driver (libsd.js → libspu.js) on
+// ModernSpu (js/core/modernSpu.js): identical sequencing, timings and game
+// semantics; modern float32 synthesis (cubic interpolation, no PS1 reverb).
 //
 // Phase convention (documented in WORKLOG): t=0 at SdSeqPlay; sequencer tick n
-// occurs at sysclk (n+1)*58624. The absolute phase between the sequencer clock and
-// the 44100 Hz sample clock is physically unknowable without full-game emulation;
-// every relative timing is exact.
+// occurs at sysclk (n+1)*58624. The absolute phase between the sequencer clock
+// and the 44100 Hz sample clock is physically unknowable without full-game
+// emulation; every relative timing is exact.
+//
+// Events (visualization): every note/cc event carries its absolute time in
+// seconds (tick-quantized, 577.8704 Hz resolution) — authoritative regardless
+// of how the engine is advanced (live, seek skip, offline render).
 
 import { SPU } from './spu.js';
+import { ModernSpu } from './modernSpu.js';
 import { Libspu } from './libspu.js';
 import { Libsd, VabHdr } from './libsd.js';
 import { LayerConfig } from './layers.js';
@@ -18,30 +30,34 @@ import {
   SEQ_PLAY, SEQ_END,
 } from './constants.js';
 
-export class HwEngine {
-  constructor() {
-    this.spu = new SPU();
+export class KdtEngine {
+  /** @param spuBackend SPU (hardware path) or ModernSpu (modern path) */
+  constructor(spuBackend) {
+    this.spu = spuBackend;
     this.libspu = new Libspu(this.spu);
     this.libsd = new Libsd(this.libspu);
     this.tick_n = 0;
     this.timer_sync = 0;
     this.playing = false;
     this.layerConfig = new LayerConfig(0, 0x7F, false); // game layer model
-    this._events = [];        // visualization events
+    this._events = [];        // visualization events (each with .time seconds)
     this.onEvents = null;     // callback(list) after each tick batch
+    this._looped = false;     // set at the first loop-back (full-track end)
     // last CC7 value asserted per channel by the layer engine (to avoid
     // spamming the visualization event stream with identical re-assertions)
     this._lastLayerVol = new Int16Array(16).fill(-1);
+    this._tickTime = 0;      // seconds — timestamp of the current tick batch
+    this._locBefore = null;  // per-track data positions at the last tick
 
-    // visualization hooks
+    // visualization hooks (game nullsubs) — timestamps attached per tick
     this.libsd.onNoteOn = (vo, note, chan, volL, volR) => {
-      this._events.push({ t: 'on', vo, note, chan: chan & 0xF, vel: 0, volL, volR });
+      this._events.push({ t: 'on', vo, note, chan: chan & 0xF, vel: 0, volL, volR, time: this._tickTime });
     };
     this.libsd.onKeyOff = (chan, note) => {
-      this._events.push({ t: 'off', chan, note });
+      this._events.push({ t: 'off', chan, note, time: this._tickTime });
     };
     this.libsd.onMidiInfo = (type, ch, val) => {
-      this._events.push({ t: 'cc', type, ch: ch & 0xF, val });
+      this._events.push({ t: 'cc', type, ch: ch & 0xF, val, time: this._tickTime });
     };
   }
 
@@ -78,6 +94,8 @@ export class HwEngine {
     this.tick_n = 0;
     this.timer_sync = 0;
     this._lastLayerVol.fill(-1);
+    this._looped = false;
+    this._locBefore = null;
     return slot;
   }
 
@@ -94,12 +112,34 @@ export class HwEngine {
 
   get status() { return this.libsd.SdGetSeqPlayStatus(this.slot); }
 
+  /** True once the sequence rewound to its loop point (full-track end for
+   *  looping KDTs). Detected inside tick(); read-only. */
+  get looped() { return this._looped; }
+
   /** Advance the timeline by one sequencer tick (one RCNT2 interrupt). */
   tick() {
     const t = (this.tick_n + 1) * SYSCLK_PER_SEQ_TICK;
     this.spu.sim_time = t;
+    this._tickTime = t / MASTER_CLOCK;   // event timestamps for this batch
+
+    const song0 = this.libsd.smf_song[0];
+    if (this._locBefore === null) this._locBefore = song0.tracks_0.map(p => p.mf_data_loc_0);
+    const locBefore = this._locBefore;
 
     this.libsd.midi_smf_main();
+
+    // loop-back detection: the driver rewound ANY track of song 0 to its loop
+    // point (KDT loop CCs; covers SMF-mode loop handling too). Some songs park
+    // an already-finished track at its post-EOF loop point (T: track 0 rests
+    // there) so a single-track check would MISS the loop — check all 32.
+    // Nothing else in the driver decreases a track data position.
+    if (!this._looped) {
+      const tracks = song0.tracks_0;
+      for (let tr = 0; tr < 32; tr++) {
+        if (tracks[tr].mf_data_loc_0 < locBefore[tr]) { this._looped = true; break; }
+      }
+    }
+    this._locBefore = song0.tracks_0.map(p => p.mf_data_loc_0);
 
     // Game BGM layer model (sd_call.c Sd_MidiChannelsVolumeSet, steady state):
     // asserted every tick from tick 10 (after the song's own start CC7 events;
@@ -149,10 +189,16 @@ export class HwEngine {
     return ev;
   }
 
-  /** Offline render: returns Int16Array interleaved stereo at 44100 Hz. */
+  /** Offline render: returns the whole output so far (Int16 for HW, Float32
+   *  for modern), interleaved stereo at 44100 Hz. */
+  releaseOutput() { return this.spu.releaseOutput(); }
+
+  /** Streaming: samples rendered since the last take. */
+  takeOutput() { return this.spu.takeOutput(); }
+
+  /** Offline render of N seconds (used by the golden comparison harness). */
   renderSeconds(seconds, onProgress = null) {
     const end = Math.floor(seconds * MASTER_CLOCK);
-    // render in 0.25s chunks so progress callbacks and cancellation work
     let chunkEnd = 0;
     while (chunkEnd < end) {
       chunkEnd = Math.min(chunkEnd + Math.floor(MASTER_CLOCK / 4), end);
@@ -164,9 +210,9 @@ export class HwEngine {
   }
 
   /** Create a fresh engine loaded with the same data (deterministic replay:
-   * used for pause/resume/seek — replaying from 0 is bit-identical). */
+   *  used for pause/resume/seek — replaying from 0 is bit-identical). */
   restart(layerConfig) {
-    const eng = new HwEngine();
+    const eng = new this.constructor();
     eng.layerConfig = layerConfig || this.layerConfig;
     eng.load(this._kdtBytes, this._vabBytes);
     eng.play();
@@ -177,7 +223,8 @@ export class HwEngine {
   get tempo() { return this.libsd.SdGetTempo(this.slot); }
   get beat() { return this.libsd.SdGetSeqBeat(this.slot); }
 
-  /** Voice state snapshot for the UI. */
+  /** Voice state snapshot for the UI (works for both backends: identical
+   *  fields — SPU and ModernSpu share the Voice class). */
   voiceState() {
     const out = [];
     for (let vo = 0; vo < 24; vo++) {
@@ -195,4 +242,14 @@ export class HwEngine {
     }
     return out;
   }
+}
+
+/** Hardware-accurate engine: byte-identical PS1 SPU output. */
+export class HwEngine extends KdtEngine {
+  constructor() { super(new SPU()); }
+}
+
+/** Modern engine: same driver, modern float32 synthesis (see modernSpu.js). */
+export class ModernEngine extends KdtEngine {
+  constructor() { super(new ModernSpu()); }
 }

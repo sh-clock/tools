@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KDT Player — Silent Hill sequenced music (KDT + VAB)</title>
-<meta name="description" content="Play, visualize and convert Silent Hill PS1 BGM (.KDT + .VAB) with byte-identical hardware-accurate SPU emulation or a modern WebAudio path. Export MIDI, SF2, WAV, FLAC, MP3.">
+<title>KDT Player</title>
+<meta name="description" content="Play Silent Hill PS1 BGM (.KDT + .VAB): byte-identical hardware emulation or modern float synthesis. Export MIDI, SF2, WAV, FLAC, MP3.">
 <link rel="stylesheet" href="css/style.css">
 <script src="js/vendor/lame.min.js"></script>
 </head>
@@ -13,64 +13,66 @@
   <div class="brand">
     <a href="../index.html" class="back" title="all tools">←</a>
     <h1>KDT <span>Player</span></h1>
-    <span class="sub">Silent Hill sequenced music · hardware-accurate</span>
   </div>
   <div class="mode">
-    <button id="modeHw" class="active" title="Byte-identical PlayStation SPU emulation — verified sample-for-sample against the original game driver">Hardware</button>
-    <button id="modeModern" title="SpessaSynth SF2 synthesis — modern signal path, game-accurate sequencing, dynamics and mix">Modern</button>
-    <div id="modeNote" class="modenote">byte-identical PS1 SPU emulation (verified vs the game driver)</div>
+    <button id="modeHw" class="active" title="Byte-identical PlayStation SPU emulation">Hardware</button>
+    <button id="modeModern" title="Same driver, modern float synthesis (no console effects)">Modern</button>
   </div>
 </header>
 
 <main class="layout">
-  <section class="left">
-    <div id="dropzone" class="dropzone">
-      <div class="dz-icon">♪</div>
-      <div class="dz-title">Drop <b>.KDT</b> + <b>.VAB</b> files</div>
-      <div class="dz-sub">or click to browse — pair them by name (e.g. <code>C.KDT</code> + <code>C.VAB</code>)</div>
-      <input type="file" id="fileInput" multiple accept=".kdt,.vab,.KDT,.VAB" hidden>
+  <section class="col left">
+    <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="add files">
+      <div class="dz-title">Drop <b>.KDT</b> + <b>.VAB</b></div>
+      <div class="dz-sub">or click to browse</div>
+      <input type="file" id="fileInput" multiple accept=".kdt,.KDT,.vab,.VAB,.vh,.VH,.vb,.VB" hidden>
     </div>
     <div class="panel">
-      <div class="panel-title">Playlist</div>
-      <div id="playlist" class="playlist"><div class="empty">Drop .KDT + .VAB pairs here</div></div>
+      <div class="panel-title">Playlist <span class="hint" id="plCount"></span></div>
+      <div id="playlist" class="playlist"><div class="empty">Drop .KDT + .VAB pairs</div></div>
     </div>
     <div class="panel">
-      <div class="panel-title">BGM layers</div>
-      <div id="layerPanel" class="layers"><div class="empty">load a track to see its layer map</div></div>
-      <label class="chk"><input type="checkbox" id="chkAuthored"> Authored (raw) mode — use only the KDT's own volume data, no layer overrides (some songs start silent: that is exactly what the file contains)</label>
+      <div class="panel-title">Layers</div>
+      <div id="layerPanel" class="layers"><div class="empty">load a track</div></div>
+      <label class="chk"><input type="checkbox" id="chkAuthored"> Raw volumes</label>
     </div>
   </section>
 
-  <section class="center">
-    <div class="nowplaying">
-      <div id="trackTitle">— nothing loaded —</div>
-      <div id="trackMeta">drop a KDT + VAB pair to begin</div>
+  <section class="col center">
+    <div class="nowplaying panel">
+      <div id="trackTitle">—</div>
+      <div id="trackMeta">drop a KDT + .VAB pair</div>
     </div>
     <div class="vizroll-wrap"><canvas id="vizRoll"></canvas></div>
     <div class="vizrow">
       <div class="vizvoices-wrap"><canvas id="vizVoices"></canvas></div>
       <div class="vizspec-wrap"><canvas id="vizSpec"></canvas></div>
     </div>
-    <div class="transport">
-      <button id="btnPrev" title="previous (Shift+←)">⏮</button>
-      <button id="btnPlay" title="play (Space)" disabled>▶</button>
-      <button id="btnPause" title="pause/resume (Space)">❚❚</button>
-      <button id="btnStop" title="stop">⏹</button>
-      <button id="btnNext" title="next (Shift+→)">⏭</button>
-      <div class="poswrap"><div class="posbar-bg"><div id="posBar"></div></div><span id="timeNow">0:00</span></div>
-      <label class="chk inline"><input type="checkbox" id="chkLoop" checked> loop list</label>
-      <label class="vol">VOL<input type="range" id="volMaster" min="0" max="100" value="90"></label>
+    <div class="transport panel">
+      <div class="seekrow">
+        <span id="timeNow" class="time">0:00</span>
+        <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="seek" disabled>
+        <span id="timeTotal" class="time">0:00</span>
+      </div>
+      <div class="controls">
+        <button id="btnShuffle" class="tgl" title="shuffle" aria-pressed="false">⇄</button>
+        <button id="btnPrev" title="previous">⏮</button>
+        <button id="btnPlay" class="primary" title="play/pause (Space)" disabled>▶</button>
+        <button id="btnNext" title="next">⏭</button>
+        <button id="btnRepeat" class="tgl" title="repeat" aria-pressed="false">↻</button>
+        <label class="vol" title="volume"><input type="range" id="volMaster" min="0" max="100" value="90" aria-label="volume"></label>
+      </div>
     </div>
   </section>
 
-  <section class="right">
+  <section class="col right">
     <div class="panel">
       <div class="panel-title">Export</div>
       <div class="expgrid">
         <label>Format
           <select id="expFormat">
-            <option value="wav">WAV — lossless</option>
-            <option value="flac">FLAC — lossless</option>
+            <option value="wav">WAV</option>
+            <option value="flac">FLAC</option>
             <option value="mp3">MP3</option>
             <option value="mid">MIDI (.mid)</option>
             <option value="sf2">SoundFont (.sf2)</option>
@@ -79,35 +81,22 @@
         <label id="qualityWrap">Quality
           <select id="expQuality"></select>
         </label>
-        <label>Seconds (audio formats)
+        <label>Length
+          <select id="expScope">
+            <option value="full" selected>Full track</option>
+            <option value="first">First N seconds</option>
+          </select>
+        </label>
+        <label id="expDurWrap" hidden>Seconds
           <input type="number" id="expDur" value="60" min="1" max="600" step="1">
         </label>
-        <select id="expTempoMode" style="display:none">
-          <option value="game">game timing (recommended)</option>
+        <select id="expTempoMode" hidden>
+          <option value="game">game timing</option>
           <option value="intended">intended timing</option>
         </select>
         <button id="btnExport" class="primary">Export</button>
         <div id="exportStatus" class="expstatus">ready</div>
       </div>
-      <p class="expnote">WAV/FLAC/MP3 render through the currently selected engine at 44100 Hz stereo
-      (Hardware = sample-identical to the PlayStation; Modern = SpessaSynth SF2 synthesis).
-      MIDI exports the sequence with game timing (current layer state baked in);
-      SoundFont exports the VAB samples with SPU envelopes and loop points.</p>
-    </div>
-    <div class="panel">
-      <div class="panel-title">About the accuracy</div>
-      <p class="about">Playback is a verbatim port of the game's own sound driver
-      (<code>libsd</code>, from the <a href="https://github.com/shdecompilations/silent-hill-decomp" target="_blank" rel="noopener">Silent Hill decompilation</a>, GPL-3.0)
-      running on a PlayStation SPU emulation ported from
-      <a href="https://github.com/libretro/swanstation" target="_blank" rel="noopener">swanstation</a>.
-      The sequencer runs on the original 577.87 Hz root-counter clock with the original integer
-      math; output is verified <b>sample-for-sample identical</b> to the compiled game driver for
-      the entire soundtrack. No game assets are included — bring your own extracted files.</p>
-      <p class="about">The layer panel reproduces the game's adaptive-music system: each song's
-      channels are grouped into layers (the map comes from the game code) and the game raises
-      or mutes whole layers depending on the scene's tension. Base-layer channels always play
-      at the volumes stored in the KDT. Default here: all layers on (the full arrangement —
-      a real in-game state at maximum tension).</p>
     </div>
   </section>
 </main>
