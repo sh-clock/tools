@@ -10,6 +10,7 @@
 import { renderFullTrack, floatToInt16 } from './core/fulltrack.js';
 import { BufferPlayer } from './audio/player.js';
 import { LayerConfig, detectSongSet, SONG_LAYER_CHANNELS } from './core/layers.js';
+import { VabHdr } from './core/libsd.js';
 import { Visualizer } from './viz/visualizer.js';
 import { exportMidi } from './export/midiExport.js';
 import { exportSf2 } from './export/sf2Export.js';
@@ -32,6 +33,7 @@ const state = {
   currentSet: 0,
   cache: null,        // {key, rendered} — the single kept render
   _render: null,      // in-flight render {key, gen, signal, promise}
+  pendingRestore: null, // {pos, playing} — intent held across an in-flight re-render
   gen: 0,             // generation counter (async supersede guard)
   rendering: false,
   renderingGen: 0,
@@ -149,6 +151,17 @@ function addFiles(files) {
       const tracks = new DataView(kdtBytes.buffer, kdtBytes.byteOffset).getUint32(12, true);
       if (tracks > 32) { toast(`${it.kdt.name}: invalid track count ${tracks}`, 'bad'); skipped++; continue; }
       if (vabBytes[0] !== 0x70) { toast(`${it.vab.name}: not a VAB file`, 'bad'); skipped++; continue; }
+      // the VAB body must exist: the file must cover the header (0xA20 +
+      // ps*0x200, exactly as the engine computes it) plus at least one ADPCM
+      // block — a lone .VH (header-only) fails here
+      {
+        const vh = VabHdr.read(vabBytes, 0);
+        const vhSize = 0xA20 + vh.ps * 0x200;
+        if (vabBytes.length < vhSize + 16) {
+          toast(`${it.vab.name}: VAB body missing (header-only file?)`, 'bad');
+          skipped++; continue;
+        }
+      }
       state.playlist.push({
         id: nextId++,
         name: baseName(it.kdt.name),
@@ -175,9 +188,20 @@ function removeItem(id) {
   if (i === state.current) state.cache = null;   // the cached render belongs to this track
   state.playlist.splice(i, 1);
   if (state.current === i) {
-    stopPlayback();
+    // settle the new current FIRST (an empty playlist must disable transport,
+    // not leave the removed song's data on screen)
     state.current = state.playlist.length ? Math.min(i, state.playlist.length - 1) : -1;
-    if (state.current >= 0) select(state.current);
+    state.pendingRestore = null;
+    stopPlayback();
+    if (state.current >= 0) {
+      select(state.current);
+    } else {
+      $('#trackTitle').textContent = '—';
+      $('#trackMeta').textContent = 'drop a KDT + .VAB pair';
+      $('#layerPanel').innerHTML = '<div class="empty">load a track</div>';
+      viz.setSong({ events: [], duration: 0.001, snapshots: [] });
+      vizSong = null;
+    }
   } else if (state.current > i) {
     state.current--;
   }
@@ -308,7 +332,6 @@ async function ensureRendered(label = '') {
   state.rendering = true;
   state.renderingGen = gen;
   updateTransport();
-  const i = state.current;
   const trackId = t.id;
   setStatus(`${label}rendering…`);
   setRowStatus(trackId, '…');
@@ -338,6 +361,9 @@ async function ensureRendered(label = '') {
       if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
       throw e;                       // callers treat as a silent no-op
     }
+    // real error: the render is dead — we own the flag unless a newer
+    // generation took over; clean up so the transport never bricks
+    if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
     throw e;
   }
   if (state._render && state._render.promise === promise) state._render = null;
@@ -373,6 +399,7 @@ async function playFrom(sec) {
     state.player.load(rendered);
     state.player.setVolume(state.volume);
     state.player.play(sec || 0);
+    state.pendingRestore = null;      // the intent has been applied
     $('#seek').disabled = false;
     $('#timeTotal').textContent = fmtTime(rendered.duration);
     $('#seek').max = 1000;
@@ -402,6 +429,7 @@ function stopPlayback() {
   cancelInFlightRender();
   if (state.player) state.player.stop();
   state.rendering = false;   // a stopped session unsticks the UI immediately
+  state.pendingRestore = null;
   setStatus('ready');
   cancelRaf();
   updateTransport();
@@ -548,14 +576,20 @@ function buildLayerPanel() {
 
 /** Layer/authored/mode changes re-render (deterministic replay) and restore
  *  the same position — playing resumes, paused stays paused at that position.
- *  (The old code took the `select()` branch when paused and never re-rendered,
- *  so resume streamed the OLD settings' buffer — audit round 1, MAJOR.) */
+ *  The position/playing intent is held in state.pendingRestore across an
+ *  in-flight re-render: while the render runs the player is stopped, so a
+ *  SECOND settings change during the render must not read pos=0/paused from
+ *  the stopped player (audit round 2, MAJOR). Cleared once applied. */
 function rerenderIfLoaded() {
   if (!state.player || !state.player.buffer) return;
   const t = state.playlist[state.current];
   if (!t) return;
-  const pos = Math.max(0, Math.min(state.player.positionSeconds, t.duration || state.player.duration));
-  const wasPlaying = state.player.playing;
+  const prior = state.pendingRestore;
+  const pos = prior
+    ? prior.pos
+    : Math.max(0, Math.min(state.player.positionSeconds, t.duration || state.player.duration));
+  const wasPlaying = prior ? prior.playing : state.player.playing;
+  state.pendingRestore = { pos, playing: wasPlaying };
   state.cache = null;              // force a fresh render with the new settings
   if (wasPlaying) {
     playFrom(pos);
@@ -581,6 +615,7 @@ async function playFromPaused(pos) {
     state.player.load(rendered);
     state.player.setVolume(state.volume);
     state.player.seek(pos);         // stores the paused position; no playback
+    state.pendingRestore = null;    // the intent has been applied
     $('#seek').disabled = false;
     $('#seek').value = Math.round(Math.min(1, pos / rendered.duration) * 1000);
     $('#timeNow').textContent = fmtTime(pos);
@@ -621,9 +656,14 @@ async function doExport() {
       return;
     }
     // audio formats: reuse/produce the full-track render, then slice
+    const trackId = t.id;
     const gen = state.gen;
     const rendered = await ensureRendered('export: ');
     if (state.gen !== gen && state.rendering) return;  // superseded mid-export
+    // the 30 ms yield lets the user switch tracks — never export the current
+    // render under the CAPTURED track's name (audit round 2, MINOR)
+    const nowT = state.playlist[state.current];
+    if (!nowT || nowT.id !== trackId) { setStatus('export cancelled — track changed'); return; }
     let pcmF = rendered.pcm;
     let secs = rendered.duration;
     if (scope === 'first') {
@@ -656,7 +696,7 @@ function updateQualityOptions() {
   const q = $('#expQuality');
   const audio = fmt === 'wav' || fmt === 'flac' || fmt === 'mp3';
   $('#expScope').parentElement.style.display = audio ? '' : 'none';
-  $('#expDurWrap').hidden = !(audio && $('#expScope').value === 'first');
+  $('#expDurWrap').style.display = (audio && $('#expScope').value === 'first') ? '' : 'none';
   $('#qualityWrap').style.display = audio ? '' : 'none';
   $('#expTempoWrap').style.display = fmt === 'mid' ? '' : 'none';
   if (fmt === 'wav') {
@@ -719,14 +759,24 @@ window.addEventListener('DOMContentLoaded', () => {
     if (!state.player || !state.player.buffer || state.player.duration <= 0) return;
     const target = (parseInt(e.target.value, 10) / 1000) * state.player.duration;
     clearTimeout(seekTimer);
-    seekTimer = setTimeout(() => { state.player.seek(target); }, 120);
+    seekTimer = setTimeout(() => {
+      state.player.seek(target);
+      if (!state.player.playing) {   // paused: refresh the display directly
+        $('#timeNow').textContent = fmtTime(target);
+        viz.render(target);
+      }
+    }, 120);
   });
 
   $$('#modeHw, #modeModern').forEach(b => b.addEventListener('click', () => {
     const m = b.id === 'modeHw' ? 'hw' : 'modern';
     if (state.mode === m) return;
-    $$('#modeHw, #modeModern').forEach(x => x.classList.remove('active'));
+    $$('#modeHw, #modeModern').forEach(x => {
+      x.classList.remove('active');
+      x.setAttribute('aria-pressed', 'false');
+    });
     b.classList.add('active');
+    b.setAttribute('aria-pressed', 'true');
     state.mode = m;
     if (state.player && state.player.buffer) rerenderIfLoaded();
     else updateTransport();

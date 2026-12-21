@@ -932,3 +932,314 @@ Live probes (node + Playwright trusted events): B2 modern render snapshot/step c
   goldens 40/40, all exporter suites, Playwright E2E ALL PASS (incl. new C3
   paused-mode-switch). Corpus stress re-running in chunks (sandbox kills
   background processes between calls — chunked via KDT_CORPUS_FROM).
+
+### AUDIT AGENT D (modernSpu round 2) — 2026-12-21
+Scope: verify the 598bac4 rewrite of js/core/modernSpu.js with fresh eyes (nothing assumed); line-by-line compare vs js/core/spu.js ground truth; judge the new tests 7/8a/8b. REPORT ONLY — nothing fixed.
+Method: full reads of modernSpu.js/spu.js/tests/node/modernEngine.test.mjs; git show 598bac4 (old-vs-new); grep for cache leftovers; fresh ADSR re-derivation of test 7's pinned-env claim; checkpoint-cycle computation for 8b; empirical probe of the lookahead at loop seams (/home/z/auditD-probe/probe_seam.mjs); both suites run.
+Tests: `node tests/node/modernEngine.test.mjs` → ALL PASSED (1-9). `node tests/node/compare.js --all` → 40/40 passed. HW path not regressed.
+
+VERIFIED CLEAN (checklist A-F, one line each):
+- A _readBlock == spu.js _readAdpcmBlock and _decodeBlockCurrent == spu.js _decodeBlock, line for line: 16B fast path + per-byte RAM wrap, guard rotation w[28..30]→w[0..2], shift>12→9, filter clamp 4, nibble s16(nib<<12)>>shift, filter tables, clamp16 history, adpcm_last_samples commit, current_block_flags commit. No divergence.
+- B lookahead: decoded with a copy of history, writes ONLY this._next[vi] (no state commit); history at lookahead time == history at the next entry (nothing else writes adpcm_last_samples in between). _nextValid invalidated at block entry (:168), at the boundary BEFORE the loop jump (:227), at the ADSR-Off gate (:154), at KOFF (:274) and KON (:278). Post-jump walk verified in code AND empirically (probe frame 112: taps == decode(repeat+2), exact; taps can never read a stale _next — boundary clears, next entry re-decodes before any tap use). keyOff→keyOn reuse clears on both paths.
+- C cubic taps in bounds and on the contiguous timeline: w is Int16Array(31) — max w[5+sIdx] sIdx≤25→w[30], w[4+sIdx] sIdx≤26→w[30], w[2+sIdx] sIdx≤27→w[29]; nxt[sIdx−26]∈{nxt[0],nxt[1]}; xm1 at sIdx 0 = w[2] = previous block's 3rd-to-last sample (guard) = timeline sample −1. Correct.
+- D float chain mirrors applyVolume(>>15) at every stage: sample×(s16(adsr_vol)/32768) → ×(voice level/32768) → ×(main level/32768); no sum clamp16 (sanctioned); last_volume int16-clamped+rounded (dormant PM); output int16-scale Float32 → fulltrack /32768 (both backends, one scale) → player ±1 Float32; floatToInt16 exact round-trip. No scale confusion anywhere.
+- E zero cache leftovers: no VagEntry/_cacheFor/_decodeVag/_cubicAt/_vag anywhere in product code (only the unrelated app render cache + an accurate test comment describing the round-1 bug); spu.js dead exports removed with no remaining importers; round-1 INFO A7 (ram.fill bypassing cache invalidation) mooted by the rewrite.
+- Round-1 fixes all present and correct: A1 (per-voice verbatim decode + tests 7/8a/8b), A2 (:251 comment 0.7F00→0.9922), A3 (cnt_irq9_enable field + gate :152), A4 (:200 s16), A5 (:202 int16 last_volume), A8/A9 (dead code + exports gone).
+
+FINDINGS:
+1. MINOR js/core/modernSpu.js:166-171 — loop-end-block lookahead reads the LINEAR next block, not the post-jump block. At the last 2 sample positions (sIdx 26/27, frac>0) of a flags&1 block, the cubic +1/+2 taps come from decode(current_address+2) — the block after the end block in MEMORY — while the true timeline continuation is reg_repeat_address. The inline comment claims "the next block in walk order", which is wrong for loop-end blocks (walk order jumps). PROVEN (probe, synthetic VAG, filter 0, pitch 1.25): during the loop-end block _next[0] == decode(current+2); engine output at the tail frame = 9508.83 == hermite(linear-next taps) EXACTLY, vs 7032.41 for the true-timeline taps — a 34%-of-full-scale deviation on that single frame. Post-jump side is correct (frame 112 == decode(repeat+2) taps, exact; no stale read). Not a false positive: reproduced twice (state inspection + audio arithmetic), code path walked by hand. Impact: ≤2 output samples per loop-end block per pass; in the current fulltrack pipeline (stops at first loop-back) it fires once per render at the terminal wrap → sub-audible today; latent audible tick at every wrap in any future multi-loop render; same class as round-1 A1 (also MINOR). Suggested fix (NOT applied): at entry decode the lookahead at `(block.flags & 0x01) ? (v.reg_repeat_address & 0xFFFE) : (v.current_address + 2)`, with re-invalidation if reg_repeat_address is written mid-block (0x0E) — or re-decode the lookahead at the boundary before the wrap.
+2. INFO tests — the loop-seam taps are untested: 8b's checkpoints (P=49/99/199/298/449/699 → block1 p1 ib21, block3 p1 ib15, block1 p3 ib3, block1 p4 ib18, block1 p6 ib1, block3 p8 ib27) compare WINDOW state, never the +1/+2 taps; with pitch 1.0/frac 0 the taps beyond x0 don't affect output. Finding 1 is therefore invisible to the suite. A checkpoint landing at sIdx 26/27 with frac≠0 of the loop-end block (comparing against hand-computed true-timeline taps) would close the gap.
+3. INFO test 8a asserts less than its header claims: "samples are exactly nibble<<12" has no direct window-content assert (only phase/repeat-address/emitted=300 — all correct as verified); the filter-0 decode exactness is actually pinned by test 7's audio path. Also trivial: _decodeLookahead's return value (block.flags) is unused by its only caller.
+4. Test-strength judgments (asked): test 7 is NOT a tautology — the oracle is an independent hand-written hermite + timeline; its pinned-env claim re-derived from the ADSR table is correct (frames 1-3 attack +14336 → 32767, frame 4 decay → 16383, frame 5 → 30719, frame 6 → 32767; reg_adsr_volume USED = 0x7FFF from frame 7 on; P(n)=(n−1)×1.25 exact; K chain 0x7FFF/0x4000/0x7F00 exact); tolerance 1e-3 sits above Float32 output quantization (worst 4.88e-4) and far below any formula/tap error. Test 8b is NOT vacuous — checkpoints span loop passes 1/3/4/6/8 (700 = 7 full 84-sample passes after the 112-sample first pass); per-pass entry histories differ under filter 4, so a decode-once regression (round-1 A1 class) fails at t=200 and walk bookkeeping fails the address/flags equality.
+
+VERDICT: the 598bac4 rewrite is correct and complete for its stated goal — per-voice verbatim decode with hardware loop-history parity is proven (line-by-line vs spu.js + 8b across 8 passes + 40/40 goldens). One genuine residual defect found (finding 1, MINOR: the cubic +1/+2 taps at loop-end-block tails read the linear-next block instead of the post-jump block — ≤2 samples per loop pass, sub-audible in the shipped pipeline, latent for multi-loop). No CRITICAL, no MAJOR. State: PASS with one MINOR follow-up.
+
+### AUDIT AGENT E (pipeline round 2) — 2026-12-21
+Scope: verify the 598bac4 fixes with fresh eyes and hunt for new issues —
+js/core/fulltrack.js, js/main.js, js/audio/player.js, js/core/engine.js,
+tests/browser/e2e_playwright.py. REPORT ONLY — nothing fixed.
+Method: full file reads; interleaving analysis of the single-flight protocol
+(gen/renderingGen/_render ownership, microtask ordering); spu.js output
+emission check for the MAX_STEPS guard; no TODO/FIXME grep hits; live
+Playwright probes in /home/z/probe-e (corrupt-VAB export, double layer toggle
+mid-re-render, export/next 30ms race, pcm-identity for C3) — read-only w.r.t.
+the repo; both suites run.
+Tests: `node tests/node/modernEngine.test.mjs` → ALL PASSED (1-9).
+`python3 tests/browser/e2e_playwright.py` → ALL PASSED (A..F, incl. C3).
+
+ROUND-1 FIX VERIFICATION (all clean unless noted):
+- fulltrack cancellation signal (checks at loop top + post-yield), cap-enters-
+  tail (fires only with ≥480 s pcm; tail ≤ 10 s → ≤490 s total; tailSteps/
+  silentSteps reset at the transition; break conditions unreachable-skip
+  impossible), t=0 snapshot pre-seed, exact-size output copy, MAX_STEPS
+  (unreachable in practice: spu._execute emits to sim_time regardless of voice
+  activity so pcmLen grows every step → 480 s cap fires at ~14.4k steps ≪
+  400k; stepCount++ at loop top even with empty output; break exits cleanly).
+- main.js single-flight: two rapid playFrom calls are race-free (the
+  `state._render.promise === promise` guards compare identity; the first
+  call's rejection runs as a microtask AFTER the second call reassigned
+  _render synchronously — verified statement-by-statement, no microtask
+  checkpoint between cancelInFlightRender() and the reassignment);
+  renderingGen ownership correct across owner/dedup/supersede/stop paths.
+- player.js load no-op: all callers pass explicit positions (playFrom →
+  play(sec||0), playFromPaused → seek(pos), togglePlayPause → play() whose
+  end-check restarts at 0 after a natural end); no caller relies on the
+  skipped _pausePos reset. B6 verified.
+- engine.js loop detection: all 32 tracks compared against the previous
+  tick's positions, _locBefore seeded before the first midi_smf_main and
+  re-seeded every tick; restart() gone. Verified.
+- raf lifecycle: pause cancels after the last paint at the pause position;
+  natural end (repeat off, last track) cancels; startRaf only called with a
+  loaded buffer and the tick re-checks player/buffer; double-start impossible
+  (cancelAnimationFrame before re-arm).
+- Space/keyboard: dz has tabindex=0+role=button; Enter/Space handled once
+  (preventDefault+stopPropagation, divs have no default activation → no
+  double dialog); document handler skips INPUT/SELECT/TEXTAREA/BUTTON and
+  #dropzone; Space on the <a> back-link is harmless (links don't use Space);
+  shift-arrows skipped on focused buttons. B3/B4 verified.
+- C3a correctly fails if the paused re-render regresses (it waits for
+  cache.key === 'hw'); C1/C2/C3, D, E1-E3, F all pass.
+
+FINDINGS (new, round-2):
+1. MAJOR js/main.js:646-651 (with :308, :458-460, :469) — doExport's catch
+   never clears `state.rendering` on a NON-cancel render failure (playFrom
+   :387 and playFromPaused :596 do; ensureRendered's own catch only handles
+   'render cancelled'). A track whose VAB/KDT passes the shallow add-time
+   validation (magic bytes) but fails deep in the driver (e.g. VAB fsize
+   field huge → SdSpuMallocWithStartAddr → SdVabOpenHeadSticky −1) bricks the
+   transport when exported before ever being played. PROVEN live (probe 1):
+   after 'Export failed: SdVabOpenHeadSticky failed (not a VAB?)' →
+   rendering=true, btnPlay/btnNext/btnPrev disabled showing '…', Space
+   dead; with nothing ever played only deleting the track (removeItem →
+   stopPlayback) or reloading recovers. The play path recovers (control run:
+   rendering=false after a failed play) — only the export path leaks.
+2. MAJOR js/main.js:553-567 + :365/:391-393 + js/audio/player.js:102-106 —
+   a SECOND settings change during a re-render loses the playback position
+   and flips playing→paused. Mechanism: the first change's playFrom calls
+   stopSourcesOnly → player.stop() zeroes _pausePos; while that render is in
+   flight, positionSeconds() = 0, so rerenderIfLoaded's pos capture (:557)
+   reads 0 and wasPlaying=false → playFromPaused(0). Layer checkboxes and
+   mode buttons are NOT disabled while rendering, and renders take 10-20 s
+   (B2 hw ≈ 16.5 s wall) — the window is the whole render. PROVEN live
+   (probe 2): playing at 6.3 s → toggle layer A → toggle layer B 1 s later →
+   settles PAUSED at 0.00 s (was: playing at 6.3 s). Also the round-1 B1
+   contract ("restore the same position — playing resumes") breaks for the
+   double-mode-switch case (ends paused at 0). Side effect visible in the
+   probe: #timeNow snaps to 0:00 for the whole re-render even on the happy
+   path.
+3. MINOR js/main.js:603/610/625/644 — export mislabel race: doExport captures
+   `t` (name/kdt/vab) BEFORE the 30 ms `await setTimeout(30)` but
+   ensureRendered resolves the CURRENT track's render; a track switch inside
+   that window (next/prev/row click) exports the NEW track's audio under the
+   OLD track's filename. PROVEN live (probe 3b, next() at +10 ms): file
+   'B2.wav', status 'exported B2.wav (19087 KB, 1:50, hw)' but the WAV is
+   C's 110.8 s render. 30 ms window — beyond human reaction but a real
+   correctness hole for scripted/automated use; fix is to re-validate
+   `t === state.playlist[state.current]` after the yield.
+4. MINOR tests/browser/e2e_playwright.py:218-224 — C3b asserts state fields
+   only (cache.key/playing/pos) and cannot detect a regression where resume
+   streams the STALE AudioBuffer while the paused re-render still populates
+   the cache (the audible engine would be old; every asserted field still
+   passes — the test cannot hear). Stronger assertion, validated live in the
+   fixed build (probe 4): `window.__state.player.pcm ===
+   window.__state.cache.rendered.pcm` (BufferPlayer keeps the source-of-truth
+   pcm; load() is identity-based) — true after both the paused re-render and
+   the resume; any load-skip/load-stale regression breaks it. Recommend
+   adding it to C3b (and C1/C2).
+5. MINOR js/main.js:383-388 / :592-597 — the play-path catch clears
+   `state.rendering` but never resets #exportStatus: after a failed playback
+   render the status sticks at 'rendering…' (probe 1 control observed
+   exactly this). Same family as round-1 B7/B8, which fixed doExport's and
+   stopPlayback's paths only. Also the silent supersede guard at :626 still
+   returns with no status (round-1 MINOR, only partly addressed — the newer
+   render's completion eventually overwrites it).
+6. MINOR (UX, acceptable but note) js/main.js:299-303 — an export deduped
+   onto a playback render that is later superseded receives RenderCancelled
+   → 'export cancelled' → the user must re-click. Correct and deterministic
+   (no wrong bytes possible: the dedup return path only ever returns renders
+   of the requested key, and same-key renders are byte-identical), but in the
+   same-key supersede case (re-clicking the current track's row mid-render)
+   a retry would have been served by the newer same-key render. A retry-once
+   in doExport (re-enter ensureRendered on RenderCancelled) would remove the
+   lost click.
+7. INFO js/main.js:295 — the early cache-hit return does not cancel an
+   in-flight render for another key (potential CPU orphan), but it is
+   UNREACHABLE today: every path that changes the render key first cancels
+   (playFrom :364 / playFromPaused :573) or nulls the cache
+   (rerenderIfLoaded :559), so a live in-flight always belongs to the current
+   key+gen. Latent robustness only; a defensive cancel there would need a
+   key check to avoid killing a same-key dedup owner.
+8. INFO js/core/fulltrack.js:58-67/154-156 — transient memory on the 480 s
+   cap: growth buffer (≤2× need ≈ 345 MB) and the exact-size copy (173 MB)
+   coexist during out.set → ~518 MB transient (+176 MB AudioBuffer on load);
+   retained result 173 MB. By design for pathological inputs only (corpus
+   tracks 83-111 s ≈ 30-40 MB).
+9. INFO js/main.js:311 — `const i = state.current;` in ensureRendered is
+   dead (unused). Trivial.
+10. INFO js/main.js:715-723 — seeking while paused updates _pausePos and the
+    slider but not #timeNow/viz (raf is cancelled while paused); the label
+    catches up on resume. Cosmetic.
+
+VERDICT: all round-1 fixes verified present and correct (B1-B14, engine loop
+detection, player no-op, keyboard, raf, fulltrack guards; both suites green).
+Two NEW MAJOR defects found in the error/interleaving paths the fixes
+introduced or left uncovered: (1) doExport leaks `state.rendering` on render
+failure → bricked transport on corrupt files; (2) a second settings change
+during a re-render resets position to 0 and stops playback. Plus 3 MINOR
+(export mislabel race in the 30 ms window; C3b test blind to the audible
+engine — stronger pcm-identity assertion proposed and validated; stuck
+'rendering…' status on failed playback) and 4 INFO. State: PASS with 2 MAJOR
+follow-ups.
+
+### AUDIT AGENT F (UI/viz round 2) — 2026-12-21
+Scope: verify the 598bac4 UI fixes with fresh eyes and hunt for anything missed —
+js/viz/visualizer.js, js/main.js (UI wiring), index.html, css/style.css, README.md
+(every claim vs code), fonts/OFL-Heebo.txt; full pixel verification of all visual
+output. REPORT ONLY — nothing fixed.
+Method: full reads; every README statement traced to code/tests; grep for directive
+leftovers; live Playwright trusted-event probes (scripts/audit_f_visual.py +
+audit_f_probe*.py — canvas getImageData pixel audits, export-visibility matrix,
+lone-.VH drop, VH+VB split concat, remove-last-track); all four README test
+commands + E2E run.
+Tests: compare.js --all → 40/40 passed. modernEngine.test.mjs → ALL PASSED (1-9).
+stress_corpus.test.mjs → corpus 40/40. e2e_playwright.py → ALL PASSED (A..F),
+zero page/console errors.
+
+ROUND-1 FIX VERIFICATION (all clean):
+- visualizer.js:127 `if (!this.spans.length) return;` now precedes the bitmap
+  assignment (:137) — empty state keeps the bitmap null and _drawRoll's else
+  branch paints 'no notes (play a track to populate)'. Live at first paint
+  (DOMContentLoaded render(0)): roll hint 448 non-bg px, no playhead (phColN=0),
+  spans=0; voices all-off (0 non-bg px in the bar region); spectrum hint 393 px
+  with _analyser null. Else-branch reachable only when spans are empty (the
+  W<=0/H<=0 guard :131 needs a zero-size canvas — impossible in this layout).
+- resize(): nulls the bitmap and _drawRoll rebuilds at the new size. Live:
+  resize while playing (1440→1100 px, roll 690→1042 px) → notes + playhead
+  redrawn (21,724 non-bg px, playhead column 232/232 px full height at ratio
+  0.0561 vs expected 0.056); resize with player null → hints repaint, zero
+  page errors. main.js:677 guards the null player correctly.
+- raf lifecycle: canceled on pause (:472) / natural end (:248) / stopPlayback
+  (:406); tick re-checks player+buffer; probe measured 457 rAF ticks while
+  playing (loop alive).
+- Space keys, dropzone focus/keydown (stopPropagation), keydown guard skipping
+  INPUT/SELECT/TEXTAREA/BUTTON/#dropzone — all verified in code and live
+  (zero page errors across every probe).
+- README: every claim traced and verified (see report); all four testing
+  commands re-run green; every file in the layout tree exists.
+
+FINDINGS (new, round 2):
+1. MAJOR (UI) index.html:90 + js/main.js:659 vs css/style.css:217-220 — the
+   export panel's "Seconds" row (#expDurWrap) is ALWAYS VISIBLE: updateQuality
+   Options hides it via the `hidden` attribute, but the author rule
+   `.expgrid label { display: flex; }` overrides the UA `[hidden]{display:none}`
+   rule. Live-measured (getComputedStyle + rect): visible in wav/full (the
+   DEFAULT state), flac/full, mid/*, sf2/* — i.e. a dangling "Seconds" number
+   input under MIDI/SF2 where Length/Quality are correctly hidden, and next to
+   "Full track" where it is meaningless. All sibling rows (#expTempoWrap,
+   #qualityWrap, scope row) correctly use style.display and work. Functional
+   impact none (value ignored unless scope=first), but it is a default-state
+   visible layout defect in a primary panel (screenshot f-export.png shows it).
+   One-line fix class: use style.display like the siblings.
+2. MINOR js/main.js:172-185 (removeItem) — two defects in the remove-last-track
+   path, live-measured: (a) stopPlayback() (→ updateTransport) runs BEFORE
+   `state.current = -1`, so with an empty playlist #btnPlay stays ENABLED
+   (btn.disabled = current < 0 evaluated with the stale current=0); clicking it
+   is a safe no-op (playFrom guards current<0) but the affordance is wrong.
+   (b) #trackTitle ('B2'), #trackMeta ('10 tracks · tickdiv 480 · 140 KB VAB')
+   and the layer panel keep the REMOVED song's data (select() is only called
+   when a next track exists) — stale until the next add.
+3. MINOR js/main.js:151 (addFiles VAB validation) — a lone .VH without its .VB
+   passes the `vabBytes[0] !== 0x70` check (a .VH header also starts with 'p')
+   and is accepted as a valid pair; play then fails deep in the driver with a
+   raw exception toast ('Playback failed: Offset is outside the bounds of the
+   DataView') and #exportStatus sticks at 'rendering…' (the stuck-status part
+   is agent E finding 5 — same live incident confirms it; state.rendering
+   itself recovers). No crash, zero page errors. Suggest validating the VAB
+   fsize field vs the byte length (or requiring the .VB).
+4. MINOR fonts/OFL-Heebo.txt — the "full text below" body is word-identical to
+   the canonical Heebo OFL (verified against OdedEzer/heebo master AND
+   google/fonts) EXCEPT the DISCLAIMER is truncated: it ends '…USE OR
+   INABILITY TO USE THE FONT SOFTWARE.' omitting the final clause 'OR FROM
+   OTHER DEALINGS IN THE FONT SOFTWARE.' (7 words); condition 4 also reads
+   'or the Author(s) or with their' where the canonical files read 'and the
+   Author(s) or with their'. Attribution line is exact ('Copyright 2014 The
+   Heebo Project Authors'), and both woff2 files are byte-identical (md5) to
+   the local-music-pwa carriers — the round-1 C6 fix is otherwise correct.
+5. MINOR (a11y, round-1 note still open) index.html:18-19 — the Hardware/Modern
+   mode buttons still use class-only activation (`.active`), no aria-pressed /
+   aria-current / radiogroup semantics; state is visual-only to AT. Shuffle/
+   repeat aria-pressed are correctly synced in updateTransport (initial
+   false/false == HTML); seek/volume aria-labels present.
+6. INFO — playlist rows are mouse-only (click-to-play, drag-reorder, ✕ remove):
+   no tabindex/role/keyboard path; .tdel has title only. Transport is fully
+   keyboard-driven (Space/arrows), so this is a gap, not a blocker.
+7. INFO — after the first playback the spectrum hint never returns (analyser
+   stays attached): stopping playback leaves the spectrum canvas blank (bars at
+   0) instead of 'spectrum (play to activate)'. Cosmetic, arguably intended.
+
+PIXEL EVIDENCE (getImageData, dpr=1, B2 hw @ ~3.6 s / 83 s):
+- roll 690×232: playhead column x=29 (expected 29.6) with 232/232 playhead-
+  colored px = full canvas height, solid #f7bd48 (sampled (247,189,71) at y=5,
+  AA blends (230,176,66)/(148,114,44) on the flanks); 1,368 total PH-family px
+  (line + triangle + solid ch0 notes); notes: 641 columns / 14,227 colored px;
+  top note colors are CH_COLORS blends over BG (#9fb592≈#b3cea6@0.6α, #807769≈
+  #9a8f80@0.6α …); 972 spans, 2,491 snapshots loaded.
+- voices 379×94: 44 lit columns (≥4 required; ≈4-6 meters active ≈ colW 15.8
+  → ~11 px each), 2,117 non-bg px, colors #b3cea6 (1,166 px) + #9a8f80 (583 px)
+  = exact CH_COLORS values, no blends (bars drawn opaque).
+- spectrum 276×94: 130 bar columns / 8,121 non-bg px; gradient stops measured
+  #5f4301 (bottom #5e4200) → #b08427/#f7bd48 (top) matching the two-stop
+  gradient; analyser attached.
+- empty state: roll 448 px hint text, 0 playhead px, spans=0; voices 0 px in
+  the bar region; spectrum 393 px hint, analyser null — all three painted
+  BEFORE any drop (viz.render(0) at DOMContentLoaded) and repainted after a
+  resize with player null.
+- resize-while-playing (1100 px): roll rebuilt 1042×232, playhead 232/232 px
+  at ratio 0.0561 (expected 0.056), notes 979 columns / 20,898 px.
+- 18/18 pixel checks PASS (scripts/audit_f_visual.py); screenshots saved:
+  tests/browser/shots/{f-empty-full,f-playing-full,f-roll-canvas,f-transport,
+  f-layers,f-export,f-vizrow}.png + player-playing.png (E2E).
+- README 'split .VH+.VB concatenated' verified live end-to-end: C.VAB split at
+  0x2820 → drop C.KDT+C.VH+C.VB → ONE track, vab.length 98,560 == original,
+  plays (110.8 s, spans 617).
+
+VERDICT: round-1 UI fixes all verified correct live (empty-state, raf, resize,
+keyboard, README claims all true, suites green, 18/18 pixel checks). One NEW
+MAJOR UI defect (the [hidden]-vs-display:flex conflict leaves the export
+"Seconds" row permanently visible, default state included), 4 MINOR
+(removeItem ordering/stale now-playing; lone-.VH accepted; OFL disclaimer
+truncation; mode-button a11y still open), 2 INFO. State: PASS with follow-ups.
+
+### SESSION 6 — audit round 2 fixes (all applied; every suite re-verified)
+- AGENT D (MINOR D1): loop-end-block cubic +1/+2 taps read the LINEAR-next
+  block instead of the post-jump block — FIXED: the lookahead is now decoded
+  at the WALK-ORDER next address (flags&1: repeat address if flags&2, zeros
+  for one-shots); a 0x0E register write invalidates the lookahead. PROOF:
+  new test 8c (frame 90 = -16140.41 post-jump vs -12953.60 linear-next).
+  D3 unused _decodeLookahead return dropped.
+- AGENT E (MAJOR E1): doExport error path leaked state.rendering (bricked
+  transport on corrupt files) — FIXED in ensureRendered's owner catch (real
+  errors clear the flag + status + transport, for ALL callers).
+  (MAJOR E2): a second settings change DURING a re-render reset position to 0
+  and flipped to paused — FIXED with state.pendingRestore: the position/
+  playing intent is held across the in-flight re-render and cleared when
+  applied (or on stop/remove).
+  E3: export re-validates the track after its 30 ms yield (no more exporting
+  C's audio under B2's name). E5: covered by the E1 fix. E9 dead var removed.
+  E10: seek while paused refreshes #timeNow + viz directly.
+  E6 (dedup lost click) accepted as designed (needs a re-click; deterministic,
+  never wrong bytes). E7 unreachable; E8 by design.
+- AGENT F (MAJOR F1): the export "Seconds" row was ALWAYS visible (the
+  `hidden` attribute is defeated by `.expgrid label{display:flex}`) — FIXED
+  with style.display like its siblings.
+  F2: removeItem settles the new current BEFORE stopPlayback (empty playlist
+  disables transport + clears now-playing/layers/viz).
+  F3: lone .VH (header-only) files rejected at add time (VAB body length
+  check vs 0xA20+ps*0x200, the engine's own formula).
+  F4: OFL text completed (disclaimer final clause + condition-4 'and').
+  F5: mode buttons now carry aria-pressed. F6/F7 INFO accepted.
+- Re-verified: modernEngine ALL PASS (incl. new 8c), goldens 40/40, corpus
+  40/40 (both engines, event parity, zero 480s caps), Playwright E2E ALL PASS
+  (incl. stronger C3b with pcm identity). Agent F's pixel audit: 18/18
+  (playhead position/extent, note rectangles, meter colors, spectrum gradient,
+  empty states, resize) — screenshots under tests/browser/shots/.

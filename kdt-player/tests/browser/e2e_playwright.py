@@ -219,9 +219,11 @@ def main():
         time.sleep(1.2)
         resumed = ev("() => ({pos: window.__state.player.positionSeconds, mode: window.__state.mode,"
                      " engine: window.__state.cache.key.split('|')[0],"
-                     " playing: window.__state.player.playing})")
-        check(resumed['playing'] and resumed['engine'] == 'hw' and resumed['pos'] > paused_pos,
-              'C3b: resume after paused mode switch plays the NEW engine', str(resumed))
+                     " playing: window.__state.player.playing,"
+                     " pcmIdentity: window.__state.player.pcm === window.__state.cache.rendered.pcm})")
+        check(resumed['playing'] and resumed['engine'] == 'hw' and resumed['pos'] > paused_pos
+              and resumed['pcmIdentity'],
+              'C3b: resume after paused mode switch plays the NEW engine (pcm identity verified)', str(resumed))
         page.click('#modeModern')         # back to modern for the remaining sections
 
         # ------------------------------------------------------------ D

@@ -310,6 +310,48 @@ console.log('PASS 1-4: sanity, event parity, voice parity, loop-back (per song)'
     assert.equal(a.current_block_flags, b.current_block_flags, `checkpoint ${t}: block flags differ`);
   }
   console.log('PASS 8b: HW-vs-modern decoded-window parity across 4+ loop passes (filter 4, 6 checkpoints)');
+
+  // ---- 8c: loop-seam taps — the +1/+2 taps at a loop-end block's tail read
+  //      the POST-JUMP lookahead (repeat block), not the linear-next block
+  //      (audit round 2, agent D finding 1). Filter 4 so the two decodes differ.
+  {
+    const mod3 = new ModernSpu();
+    setup(mod3, vag);
+    mod3.writeVoiceReg(0, 0x04, 0x1400);   // pitch 1.25: fractional positions
+    // frame f uses P(f) = (f-1)×1.25; P(90) = 111.25 = block 3 sIdx 27 frac .25
+    // — the first frame whose x1 AND x2 taps cross into the lookahead. Its
+    // walk crosses 28.5 → the loop boundary fires right after it.
+    mod3.advanceTo(768 * 91);
+    const out = mod3.takeOutput();
+    const v3 = mod3.voices[0];
+    assert.equal(out.length, 182, `frames ${out.length}`);
+    const K = (0x7FFF / 32768) * (0x4000 / 32768) * (0x7F00 / 32768);
+    const hermite = (xm1, x0, x1, x2, t) => {
+      const c1 = 0.5 * (x1 - xm1);
+      const c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
+      const c3 = 1.5 * (x0 - x1) + 0.5 * (x2 - xm1);
+      return ((c3 * t + c2) * t + c1) * t + x0;
+    };
+    // the lookahead used at frames 89-90 (block 1 = the repeat block; the array
+    // retains it after the boundary invalidated the flag)
+    const nxt = mod3._next[0];
+    const w = v3.current_block_samples;
+    // frame 90 (P 111.25): xm1/x0 = block 3 samples 26/27; x1/x2 cross into the
+    // lookahead
+    const expectPostJump = hermite(w[29], w[30], nxt[0], nxt[1], 0.25) * K;
+    const got = out[90 * 2];
+    assert.ok(Math.abs(got - expectPostJump) < 1e-3,
+      `loop-seam frame 90: got ${got.toFixed(4)} expected post-jump ${expectPostJump.toFixed(4)}`);
+    // distinguish: the linear-next block (0x1008, past the VAG) decodes differently
+    const alt = new Int16Array(28);
+    mod3._decodeLookahead(v3, 0x1008, alt);
+    const expectLinearNext = hermite(w[29], w[30], alt[0], alt[1], 0.25) * K;
+    assert.ok(Math.abs(expectLinearNext - expectPostJump) > 1e-2,
+      `test cannot distinguish post-jump vs linear-next (${expectLinearNext.toFixed(4)} vs ${expectPostJump.toFixed(4)})`);
+    assert.ok(Math.abs(got - expectLinearNext) > 1e-2,
+      `frame 90 used the LINEAR-NEXT lookahead (${got.toFixed(4)} ≈ ${expectLinearNext.toFixed(4)}) — audit D1 regression`);
+    console.log(`PASS 8c: loop-seam taps read the post-jump lookahead (frame 90 ${got.toFixed(2)}; linear-next would be ${expectLinearNext.toFixed(2)})`);
+  }
 }
 
 // ---------------------------------------------------------------------------

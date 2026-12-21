@@ -138,7 +138,6 @@ export class ModernSpu {
       last0 = clamp16(sample) | 0;
       out28[i] = last0;
     }
-    return block.flags;
   }
 
   get _blockScratch() {
@@ -163,12 +162,27 @@ export class ModernSpu {
       if ((v.current_block_flags & 0x04) && !v.ignore_loop_address)
         v.reg_repeat_address = v.current_address;
       v.has_samples = 1;
-      // lookahead for the cubic +1/+2 taps: the next block in walk order
-      // (loop jumps replace it on the next entry, like hardware)
       this._nextValid[vi] = 0;
     }
     if (!this._nextValid[vi]) {
-      this._decodeLookahead(v, (v.current_address + 2) & 0xFFFF, this._next[vi]);
+      // lookahead = the NEXT block in WALK order: a loop-end block (flags&1)
+      // continues at its repeat address (flags&2 = loops; a one-shot ends in
+      // silence, so the lookahead is zeroed), any other block continues
+      // linearly. A 0x0E register write invalidates a loop-end lookahead
+      // (repeat address may have changed) — see writeVoiceReg.
+      let nextAddr;
+      let silent = false;
+      if (v.current_block_flags & 0x01) {
+        if (v.current_block_flags & 0x02) nextAddr = v.reg_repeat_address & 0xFFFE;
+        else { silent = true; nextAddr = 0; }
+      } else {
+        nextAddr = (v.current_address + 2) & 0xFFFF;
+      }
+      if (silent) {
+        this._next[vi].fill(0);
+      } else {
+        this._decodeLookahead(v, nextAddr, this._next[vi]);
+      }
       this._nextValid[vi] = 1;
     }
 
@@ -330,6 +344,7 @@ export class ModernSpu {
         const ignore = (v.adsr_phase !== ADSRPhase.Off && !v.is_first_block) ? 1 : 0;
         v.reg_repeat_address = value;
         v.ignore_loop_address |= ignore;
+        this._nextValid[voice] = 0;   // a loop-end lookahead may now be stale
         break;
       }
     }
