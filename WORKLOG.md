@@ -165,6 +165,68 @@ SdSetMVol; PsyQ SpuInit default main volume = 0x3FFF? → VERIFY (see Open Quest
 
 ## CHANGE LOG
 
+### 2026-12-21 (session 5, part 2: parallel audit round A/B + browser stress — 2 more real bugs fixed)
+
+Audit agents A (SF2 semantics) and B (layer baking) ran on e50f56e; main did the browser
+end-to-end (skills are main-only). Agent D (test infra) hit a context deadline — relaunched after.
+
+**Agent A — SF2 export (0 CRITICAL / 0 MAJOR / 2 MINOR / 9 INFO):**
+Pan bake verified EXACTLY equivalent to both driver key-on paths for all 2^24 input triples
+(exhaustive). Worst attenuation error on shipped banks +1.03 dB (3 zones, mvol=143>127,
+documented); small-factor (<<5) >>14 truncation divergence documented in sf2Export.js header
+(worst -6.08 dB at mvol=3 x3 vol=29 — no such factors in corpus). Empty/size-1 aliasing
+bit-exact hardware semantics; 0 size-1 VAGs in corpus. FIXED items:
+- Test 3b added: synthetic size-0/size-1 aliasing case (was zero coverage).
+- WORKLOG key_on wording fixed (SdUtKeyOnV has NO CC10 term; subtracts 0x80 directly).
+
+**Agent B — layer baking + engine consistency (layer bake itself CORRECT):**
+- **[MAJOR, FIXED] HW layer toggles dead during playback**: applyLayersLive() early-returned
+  for HW-playing ("auto (per-tick assert)") but the engine's assert reads the STALE snapshot
+  engine.layerConfig captured at buildEngine() — toggles did NOTHING until pause/resume.
+  FIX: applyLayersLive refreshes state.engine.layerConfig = currentLayerConfig(); verified
+  LIVE in browser: Layer 2 off mid-play -> mask 127->125, ch1-5 CC7 127->0 in <=400 ms
+  while ch6-8 (Layer 1) stay 127; re-enable -> 127 restored.
+- [MINOR, FIXED] TEST 6 part 2 dead assertion (eq(...) && eq(...) — eq returns undefined,
+  second eq never ran). Split into separate statements.
+- [MINOR, FIXED] authored-mode default CC7 divergence: modern authored mode played GM
+  default 100 on channels without authored CC7 (HW plays libsd default 127). FIX:
+  exportMidi now pins 127 on all 16 channels for BOTH unknown songs AND authored mode
+  (hardware boot state; authored events still override). TEST 6 part 5 updated accordingly.
+- INFO verified: SpessaSynth same-tick cross-track order = lowest track first -> pins
+  (track 1) apply before authored (tracks 2..N) -> authored wins, matching HW; SONG_
+  LAYER_CHANNELS diffed vs sd_dat.c (0 diffs); all 40 SONG_NAME_TO_SET re-derived OK.
+
+**Main — browser end-to-end (agent-browser, trusted clicks; 3 demo pairs B2/C/T):**
+- **[REAL BUG, FIXED] rapid next() in modern mode -> unhandled promise rejections.**
+  Reproduced: 6 nexts 30ms apart -> up to 9 "The synthesizer has been destroyed" page errors.
+  Root cause: destroy() during in-flight addSoundBank — SpessaSynth destroy() rejects ALL
+  pending coreResponseWaiters (bundle: post destroyWorklet + r.reject(t) loop); mid-load
+  destroy rejects the waiter -> unhandled rejections; also main.js' .catch treated the
+  CANCELLATION as a failure ("Modern engine failed" toast + stopPlayback cascade).
+  FIX (modernSpessa.js): load() is cancellation-aware at every await (destroy -> silent
+  no-op resolve); destroy() is idempotent and DEFERS the synth teardown until the in-flight
+  addSoundBank settles (worklet answers normally, waiter map empty at destroy time);
+  master/analyser disconnect immediately (instant silence).
+  Verified: 6 rapid nexts (30ms gaps) -> ZERO page errors, ZERO unhandledrejections,
+  correct track playing (seqTime advancing), ctx running.
+- Dead code removed: updateChannelsUI + viz.channelState plumbing (channel bars were
+  replaced by the layer panel in session 4; the function queried 16 nonexistent
+  #chbar-N elements every RAF frame).
+- All 5 export formats re-validated from browser downloads: WAV RIFF, FLAC 44.1k/16-bit,
+  MP3 192kbps (ffmpeg decode clean), SF2 RIFF, MIDI MThd with the authored-mode pins
+  verified in-file (16x CC7=127 @ tick 0 in track 1; 9 authored CC7=0 kept in tracks 2-10).
+- Transport: next advances exactly +1 (HW and modern; earlier +2 observation was a stale
+  agent-browser ref artifact, not reproducible); 6x rapid next lands +6 mod 3; stop works.
+- NOTE: synthetic eval'd el.click() gives no user activation -> AudioContext stays
+  suspended; use trusted agent-browser clicks (or gestures) when testing audio.
+- Visual audit: all 3 canvases live (piano roll 706 colors / 10.9% active, voices 12.8%,
+  spectrum 20.3%); DOM scan: no overflow/clipped text/out-of-viewport; uniform-tile scan:
+  only theme background colors, no blank anomalies.
+
+Full battery after all fixes: compare 40/40 byte-identical; sf2Export 90/90 + Test 3b;
+midiExport 4450 checks (TEST 6 incl. authored pins); driverCheck all-tracks; FLAC 491;
+MP3 48; modernSpessa ALL.
+
 ### 2026-12-21 (session 5: recovered crashed session's in-flight export batch + hardened tests)
 
 Sandbox crashed mid-edit in the previous session; the uncommitted working tree held a coherent
@@ -174,8 +236,10 @@ interrupted edit, added the missing test coverage, and shipped it.
 **Verified against real source BEFORE shipping (evidence: /home/z/work/ref/silent-hill-decomp):**
 - Pan chain: smf_io.c:277 volume_calc `pan = vab_h.mpan_1B + ppan_12 + tpan_13 + mp->pan_1 - 0xC0`
   clamped 0..0x7F; defaults smf_io.c:700-705 (CC7=127, CC10=64, expression=127). key_on
-  (smf_snd.c:1469) uses the same chain with CC10 at its default. CC10=0 -> pan_1=1 quirk
-  (smf_io.c:1561) confirmed ported (libsd.js case 0xA).
+  (smf_snd.c:1469, SdUtKeyOnV) has NO CC10 term — it computes vab+prog+vag-0x80 directly,
+  which is numerically the volume_calc sum with CC10 at its default (agent A: exhaustively
+  equivalent for all 2^24 input triples). CC10=0 -> pan_1=1 quirk (smf_io.c:1561) confirmed
+  ported (libsd.js case 0xA).
 - Volume: multiplicative chain (any factor 0 -> silence): key_on smf_snd.c:1473+ and
   volume_calc smf_io.c:305+. mvol=0 must be SILENCE in exports.
 

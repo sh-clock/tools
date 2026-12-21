@@ -333,7 +333,11 @@ export function exportMidi(kdtBytes, options = {}) {
   // For channels mapped to layers 1..7: drop the song's authored CC7 writes
   // (the in-game layer engine overrides them every frame) and emit the layer's
   // steady-state volume (127 enabled / 0 disabled) once at t=0. Layer-0
-  // channels keep their authored CC7 (never overridden in-game).
+  // channels keep their authored CC7 (never overridden in-game) but get the
+  // libsd hardware default CC7=127 pinned at t=0 (GM/SF2 players default to
+  // 100 — a fidelity bug for channels with no authored CC7). Unknown songs
+  // (no layer map) and AUTHORED mode: every channel is layer-0 — same 127
+  // hardware-default pin on all 16 channels, all authored CC7 kept.
   // Row semantics identical to js/core/layers.js (VERBATIM g_Sd_SongLayerChannels).
   const layerConfig = options.layerConfig ?? null;
   if (layerConfig) {
@@ -357,9 +361,11 @@ export function exportMidi(kdtBytes, options = {}) {
         inject.push({ t: 0, type: 'cc', ch, ctrl: 7, val: (mask >> (v - 1)) & 1 ? 127 : 0 });
       }
       if (inject.length) tracks[0].events.unshift(...inject);
-    } else if (!layerConfig.authored) {
-      // No layer map (unknown song): every channel is effectively layer-0 —
-      // pin the libsd default CC7=127 (authored CC7 events still override).
+    } else {
+      // No layer map (unknown song) or AUTHORED mode: every channel is
+      // effectively layer-0 — pin the libsd hardware default CC7=127 at t=0
+      // (authored CC7 events still override later; the HW engine plays the
+      // same default, so this keeps authored mode faithful across engines).
       const inject = [];
       for (let ch = 0; ch < 16; ch++)
         inject.push({ t: 0, type: 'cc', ch, ctrl: 7, val: 127 });

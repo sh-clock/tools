@@ -676,6 +676,44 @@ function main() {
   console.log(`Test 3 PASS: ${checked} (adsr1,adsr2) pairs match the independent reference ` +
     `within SF2-legal ranges; ${roundTrip.length} round-tripped through synthetic VABs`);
 
+  // ---------- Test 3b: empty / size-1 VAG aliasing (synthetic) ----------
+  console.log('\n--- Test 3b: empty/size-1 VAG aliasing (synthetic) ---');
+  {
+    // Hardware: VAG start = cumulative size table x 8 bytes. sizes [0, 1, N/8]:
+    // VAG1@0 (== VAG2 start), VAG2@0 (8 bytes before VAG3 — a misaligned
+    // half-block, inexpressible in SF2), VAG3@8 (aligned). Export policy:
+    // sizes < 2 (0 or 1) alias forward to the next non-empty VAG.
+    const real = concatBlocks([
+      adpcmBlock(new Array(28).fill(7), 0x04),
+      adpcmBlock(new Array(28).fill(8), 0x02),
+      adpcmBlock(new Array(28).fill(9), 0x03),
+    ]);
+    const vab = buildSyntheticVab({
+      programs: [{ tones: [
+        // tone A -> VAG1 (size 0, empty): must alias to VAG3
+        { vag: 1, vol: 90, pan: 64, center: 50, shift: 0, min: 0, max: 127, adsr1: 0x80FF, adsr2: 0xDFF0 },
+        // tone B -> VAG2 (size 1 = 8 bytes, misaligned on hardware): must alias to VAG3
+        { vag: 2, vol: 110, pan: 80, center: 62, shift: 10, min: 30, max: 100, adsr1: 0x0032, adsr2: 0x05FC },
+        // tone C -> VAG3 (the real one)
+        { vag: 3, vol: 127, pan: 64, center: 70, shift: 0, min: 0, max: 127, adsr1: 0x80FF, adsr2: 0xDFF0 },
+      ] }],
+      vags: [new Uint8Array(0), new Uint8Array(8), real],
+    });
+    const sf2 = parseSf2(exportSf2(vab, { name: 'alias' }));
+    const model = refExpectedModel(vab);
+    validateExportedModel(sf2, model, 'aliasing', 'alias');
+    // all three tones resolve to the SAME sample (VAG3's decoded PCM)
+    assert.equal(sf2.shdr.length - 1, 1, 'aliasing: exactly one sample (VAG3)');
+    const ids = [];
+    for (const rec of sf2.igen) if (rec.oper === 53) ids.push(rec.amount);
+    assert.equal(ids.length, 3, 'aliasing: 3 zones');
+    assert.ok(ids.every((id) => id === 0), `aliasing: all zones point at sample 0 (got ${ids})`);
+    // aliased zones keep their OWN center/shift/ADSR (verified by the model
+    // above); the sample's loop geometry comes from VAG3's blocks
+    assert.equal(sf2.shdr[0].end - sf2.shdr[0].start, 84, 'aliasing: sample = 3 blocks of VAG3');
+    console.log('Test 3b PASS: size-0 and size-1 VAGs alias to the next non-empty VAG');
+  }
+
   // ---------- Test 4: third-party player ----------
   console.log('\n--- Test 4: third-party SF2 player validation ---');
   let fluidsynth = null;

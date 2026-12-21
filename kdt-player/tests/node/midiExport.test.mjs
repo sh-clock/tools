@@ -711,11 +711,12 @@ function test6() {
       const seq = at0.filter((e) => e.ch === ch);
       if (seq.length === 0) { check(false, `all-on: ch${ch} missing tick-0 CC7`); continue; }
       eq(seq[0].val, 127, `all-on: ch${ch} first tick-0 event is the 127 pin (hw default)`);
-      if (row[ch] === 0 && ch in authored0)
-        eq(seq.length, 2, `all-on: layer-0 ch${ch} keeps its authored tick-0 CC7=${authored0[ch]}`)
-          && eq(seq[1].val, authored0[ch], `all-on: ch${ch} authored ${authored0[ch]} applies after the pin`);
-      else
+      if (row[ch] === 0 && ch in authored0) {
+        eq(seq.length, 2, `all-on: layer-0 ch${ch} keeps its authored tick-0 CC7=${authored0[ch]}`);
+        eq(seq[1].val, authored0[ch], `all-on: ch${ch} authored ${authored0[ch]} applies after the pin`);
+      } else {
         eq(seq.length, 1, `all-on: ch${ch} (layer ${row[ch]}) has exactly the injection (authored dropped)`);
+      }
     }
   }
 
@@ -751,14 +752,20 @@ function test6() {
     }
   }
 
-  // 5) authored mode: identical to baseline (no injection, no drops)
+  // 5) authored mode: same hardware-default pins as the unknown-song case
+  //    (every channel is layer-0; HW plays libsd default 127, so the export
+  //    must pin it — otherwise GM/SF2 players default CC7 to 100)
   {
     const lc = new LayerConfig(3, 0x7F, true);
     const got = cc7Of(parseSmf(exportMidi(bytes, { layerConfig: lc })));
-    const base = cc7Of(parseSmf(exportMidi(bytes)));
-    deepEq(got.map((e) => [e.tick, e.ch, e.val]).sort(),
-           base.map((e) => [e.tick, e.ch, e.val]).sort(),
-           'authored mode: CC7 stream identical to baseline');
+    eq(got.length, authored.length + 16, 'authored mode: 16 hw-default pins + all authored kept');
+    const at0 = got.filter((e) => e.tick === 0);
+    for (let ch = 0; ch < 16; ch++) {
+      const seq = at0.filter((e) => e.ch === ch);
+      eq(seq[0].val, 127, `authored mode: ch${ch} pinned to hw default 127`);
+      if (ch in authored0)
+        eq(seq[seq.length - 1].val, authored0[ch], `authored mode: ch${ch} authored ${authored0[ch]} still applies`);
+    }
   }
 
   // 6) synthetic: authored CC7=0 at a LATER tick on a layer-0 channel —

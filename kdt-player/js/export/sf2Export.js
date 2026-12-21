@@ -140,6 +140,11 @@
 //    programs) would need negative attenuation, which SF2 players clamp to 0 —
 //    clamped (documented ~1 dB loss). The sequence volume (SdSeqSetVol 39/127
 //    steady state) is NOT baked: it belongs to the player/adapter, not the bank.
+//    Known approximation vs the driver's exact integer math: for SMALL factors
+//    (≲5) the driver's >>14 truncation can reach silence or diverge by up to
+//    ~6 dB (e.g. mvol=3 × mvol=3 × vol=29 is −6.08 dB here); the smallest
+//    factor in the SH1 corpus is prog mvol=47, so on shipped banks the worst
+//    error is the +1.03 dB on the three mvol=143>127 zones noted above.
 //  - pan: the driver computes pan = VabHdr.mpan + ProgAtr.mpan + VagAtr.pan +
 //    CC10 − 0xC0 (clamped 0..0x7F; libsd volume_calc). The static part
 //    (CC10 = 64) is baked into the SF2 pan generator: (static − 64) × 500/63,

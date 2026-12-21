@@ -55,6 +55,7 @@ export class ModernSpessaPlayer {
     this.onNoteOff = null;  // (ch, midi) => void
     this.onEnded = null;
     this._destroyed = false;  // load() cancellation flag (generation counter)
+    this._loadInFlight = null; // pending addSoundBank (destroy defers teardown)
     this._name = '';
     this._midiBytes = null;
     this._sf2Bytes = null;
@@ -79,13 +80,23 @@ export class ModernSpessaPlayer {
     });
 
     if (!_workletReadyContexts.has(this.ctx)) {
-      await this.ctx.audioWorklet.addModule(WORKLET_URL);
+      // Cancellation-aware: a destroy() during the await must resolve as a
+      // no-op, not reject (the caller's catch treats rejections as failures).
+      try { await this.ctx.audioWorklet.addModule(WORKLET_URL); }
+      catch (e) { if (this._destroyed) return; throw e; }
       _workletReadyContexts.add(this.ctx);
     }
     if (this._destroyed) return;
     this.synth = new WorkletSynthesizer(this.ctx, { eventsEnabled: true });
     this.synth.connect(this.master);
-    await this.synth.soundBankManager.addSoundBank(this._sf2Bytes.buffer, 'main');
+    // addSoundBank registers a response waiter inside SpessaSynth. destroy()
+    // DEFERS the synth teardown until this settles (see destroy()) so the
+    // waiter is never rejected out from under the worklet.
+    const loadP = this.synth.soundBankManager.addSoundBank(this._sf2Bytes.buffer, 'main');
+    this._loadInFlight = loadP;
+    try { await loadP; }
+    catch (e) { this._loadInFlight = null; if (this._destroyed) return; throw e; }
+    this._loadInFlight = null;
     if (this._destroyed) { this._destroySynth(); return; }
 
     // note events for the visualizer (channel here is the synth channel = MIDI ch)
@@ -139,11 +150,20 @@ export class ModernSpessaPlayer {
   }
 
   destroy() {
+    if (this._destroyed) return; // idempotent: a second destroy is a no-op
     this._destroyed = true;
     this.stop();
-    this._destroySynth();
+    // Cut the audio path immediately; the worklet keeps running so an
+    // in-flight addSoundBank can settle normally (its response waiter is
+    // resolved by the worklet — NOT rejected), then the synth is torn down.
+    // Destroying mid-addSoundBank instead makes SpessaSynth reject every
+    // pending response waiter -> unhandled promise rejections (page errors).
     try { this.master.disconnect(); } catch (e) { /* noop */ }
     try { this.analyser.disconnect(); } catch (e) { /* noop */ }
+    const inFlight = this._loadInFlight;
+    this._loadInFlight = null;
+    if (inFlight) inFlight.then(() => this._destroySynth(), () => this._destroySynth());
+    else this._destroySynth();
   }
 }
 

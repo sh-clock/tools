@@ -362,7 +362,6 @@ function startRaf() {
       nowSec = state.player.positionSeconds;
       if (state.engine) {
         viz.voiceState = state.engine.voiceState();
-        viz.channelState = state.engine.channelState();
         const ev = state.engine._events;
         if (ev.length) viz.pushEvents(ev, nowSec);
       }
@@ -381,9 +380,7 @@ function startRaf() {
         vs[i] = { on: true, env: Math.round(32767 * (1 - age)), note: n.note, chan: n.chan, lvol: 16000, rvol: 16000, prog: 0 };
       }
       viz.voiceState = vs;
-      viz.channelState = [];
     }
-    updateChannelsUI();
     $('#timeNow').textContent = fmtTime(nowSec);
     $('#posBar').style.width = ((nowSec % 30) / 30 * 100).toFixed(1) + '%';
     viz.render(nowSec);
@@ -445,25 +442,18 @@ function buildLayerPanel() {
   });
 }
 
-/** Layer toggles mid-playback: HW engine re-asserts next tick; modern engine
- *  would need a rebuild (baked into the MIDI) — restart if playing. */
+/** Layer toggles mid-playback: the HW engine re-asserts every sequencer tick
+ *  from tick 10 (engine.js per-tick assert) — it reads engine.layerConfig, so
+ *  refresh the snapshot here and the new mask applies from the next tick (the
+ *  in-game layer engine does exactly this per game frame). The modern engine
+ *  bakes layers into the MIDI — restart it if playing. */
 function applyLayersLive() {
   if (state.authored) return;
-  if (state.mode === 'hw' && state.engine && state.engine.playing) return; // auto (per-tick assert)
-  if (state.mode === 'modern' && state.modern) play(); // rebuild MIDI with new mask
-}
-
-function updateChannelsUI() {
-  // channel meters only exist in HW mode (modern mode has no per-channel driver state)
-  const cs = viz.channelState;
-  if (!cs.length) return;
-  for (let ch = 0; ch < 16; ch++) {
-    const bar = $('#chbar-' + ch);
-    if (bar) {
-      const v = (cs[ch].vol / 127) * (cs[ch].express / 127);
-      bar.style.height = Math.round(v * 100) + '%';
-    }
+  if (state.mode === 'hw' && state.engine) {
+    state.engine.layerConfig = currentLayerConfig();
+    return;
   }
+  if (state.mode === 'modern' && state.modern) play(); // rebuild MIDI with new mask
 }
 
 // ---------------------------------------------------------------- exports

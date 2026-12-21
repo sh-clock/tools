@@ -16,7 +16,6 @@ export class Visualizer {
     this.nowSec = 0;
     this.windowSec = 14;
     this.voiceState = [];
-    this.channelState = [];
     this._palette = CH_COLORS;
 
     // spectrum analyser hookup done by the app
