@@ -1562,3 +1562,26 @@ non-primary-button stick) — findings remain, no CRITICAL/MAJOR.
   cancel (consistent with the visible knob); numeric-text drags onto rows can
   reorder (harmless); tracked shot PNGs regenerate per run; browser test
   scripts leak upload-demo only on mid-run crash.
+
+### AUDIT AGENT J (round 5 closing) — 2026-12-21
+- CLOSING verification at HEAD 1e45729; both round-4 MINOR fixes verified LIVE
+  in headless Chromium (Playwright, 19/19 checks, zero page errors):
+  - I1 consolidated rejects: MutationObserver on #toast proves exactly ONE
+    toast per drop — 'B2+C pairs + garbage.txt' -> 'Added 2 tracks · 1 skipped
+    (garbage.txt: not a KDT/VAB file)'; garbage-only -> one bad-kind reason
+    toast; KDT + lone .VH (6176-byte header) -> one 'VAB body missing' toast.
+    Single text mutation in each window (no transient per-file toast).
+  - I2 seek scrubbing (trusted CDP events): right-button pointerdown
+    (button=2, mouse, trusted) leaves seeking=false — event log shows the
+    guard rejected it BEFORE the contextmenu event; slider kept updating from
+    raf during the right-hold (pos 2.02s -> 3.58s, 10 distinct values).
+    Trusted contextmenu while seeking=true (left held, right pressed, the
+    macOS swallowed-pointerup scenario) clears the flag; left-drag 25->75%
+    still scrubs (true during drag, 0.766 ratio, false after pointerup).
+- Full battery green: modernEngine ALL PASSED · compare --all 40/40 ·
+  stress_corpus 40/40 · midiExport 4450 checks + driver cross-check ·
+  sf2Export ALL PASS · flacEncoder 491/491 · mp3Export 48/48 ·
+  e2e_playwright 23/23 · visual_audit 18/18.
+- git status: only the 3 expected regenerated tracked shot PNGs; no
+  upload-demo leak; scratch files removed.
+- VERDICT: CLEAN — no new CRITICAL/MAJOR/MINOR. Audit loop CLOSED.
