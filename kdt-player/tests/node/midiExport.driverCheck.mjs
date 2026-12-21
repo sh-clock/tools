@@ -12,10 +12,14 @@
 // Usage: node tests/node/midiExport.driverCheck.mjs
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { HwEngine } from '../../js/core/engine.js';
 import { exportMidi } from '../../js/export/midiExport.js';
 
-const SND = '/home/z/work/PoC/input/SND';
+const SND = process.env.KDT_SND_DIR
+  ? resolve(process.env.KDT_SND_DIR)
+  : resolve(dirname(fileURLToPath(import.meta.url)), '../../../../PoC/input/SND');
 if (!existsSync(SND)) { console.error('FATAL: corpus not found'); process.exit(1); }
 const KDT_FILES = readdirSync(SND).filter((f) => f.endsWith('.KDT')).sort();
 

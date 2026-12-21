@@ -20,13 +20,20 @@
 //      loop markers, input not mutated.
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { exportMidi } from '../../js/export/midiExport.js';
+import { SONG_LAYER_CHANNELS, LayerConfig } from '../../js/core/layers.js';
 
 // ---------------------------------------------------------------------------
 // environment
 // ---------------------------------------------------------------------------
-const SND_CANDIDATES = [process.env.KDT_SND_DIR, '/home/z/work/PoC/input/SND', '/home/z/work/ref/PoC/input/SND'].filter(Boolean);
+const SND_CANDIDATES = [
+  process.env.KDT_SND_DIR,
+  resolve(dirname(fileURLToPath(import.meta.url)), '../../../../PoC/input/SND'),
+  '/home/z/work/PoC/input/SND', '/home/z/work/ref/PoC/input/SND',
+].filter(Boolean);
 const SND = SND_CANDIDATES.find(existsSync);
 if (!SND) { console.error('FATAL: KDT corpus not found'); process.exit(1); }
 const KDT_FILES = readdirSync(SND).filter((f) => f.endsWith('.KDT')).sort();
@@ -653,6 +660,126 @@ function test5() {
 }
 
 // ---------------------------------------------------------------------------
+// TEST 6 — layer baking (game BGM layer model, sd_call.c semantics)
+// ---------------------------------------------------------------------------
+function test6() {
+  console.log('\n== TEST 6: layer baking (game BGM layer model) ==');
+  const bytes = loadKdt('B2.KDT');
+  const ref = walkKdtFile(bytes);
+  const row = SONG_LAYER_CHANNELS[3]; // B2 -> channel-set 3: ch1-5=L2, ch6-8=L1
+  eq(row.filter((v) => v !== 0).length > 0, true, 'B2 row has layer channels');
+
+  // all CC7 events in an exported MIDI: {tick, ch, val}, in event order
+  const cc7Of = (smf) => {
+    const out = [];
+    for (let t = 0; t < smf.tracks.length; t++)
+      for (const e of smf.tracks[t].events)
+        if (e.status === 0xB0 && e.d1 === 7)
+          out.push({ tick: e.tick, ch: e.ch, val: e.d2 });
+    return out;
+  };
+  // ground truth: authored CC7 per channel from the independent KDT walk
+  // (B2 authors CC7=0 on ch0..8 at tick 0 — the "reset" pattern)
+  const authored = [];
+  for (let t = 0; t < ref.trackCount; t++)
+    for (const e of ref.tracks[t].events)
+      if (e.kind === 'cc' && e.ctrl === 7) authored.push({ tick: e.tick, ch: e.ch, val: e.val });
+  check(authored.length === 9 && authored.every((a) => a.tick === 0 && a.val === 0),
+    `B2 authored CC7 ground truth (9x tick-0 reset, got ${authored.length})`);
+  // last authored value at tick 0 per channel (hardware: applies after the default)
+  const authored0 = {};
+  for (const a of authored) if (a.tick === 0) authored0[a.ch] = a.val;
+
+  // 1) baseline: no layerConfig -> authored CC7 verbatim, nothing injected
+  {
+    const got = cc7Of(parseSmf(exportMidi(bytes)));
+    eq(got.length, authored.length, 'baseline: CC7 count == authored count (no injection)');
+    deepEq(got.map((e) => [e.tick, e.ch, e.val]).sort(),
+           authored.map((a) => [a.tick, a.ch, a.val]).sort(),
+           'baseline: authored CC7 verbatim');
+  }
+
+  // 2) game model, all layers enabled (mask 0x7F)
+  {
+    const lc = new LayerConfig(3, 0x7F, false);
+    const got = cc7Of(parseSmf(exportMidi(bytes, { layerConfig: lc })));
+    const at0 = got.filter((e) => e.tick === 0);
+    // 16 injections + authored-at-0 on layer-0 channels (ch0 only for B2)
+    const wantKept = Object.keys(authored0).filter((ch) => row[ch] === 0).length;
+    eq(at0.length, 16 + wantKept, `all-on: 16 injections + ${wantKept} kept authored-at-0`);
+    for (let ch = 0; ch < 16; ch++) {
+      const seq = at0.filter((e) => e.ch === ch);
+      if (seq.length === 0) { check(false, `all-on: ch${ch} missing tick-0 CC7`); continue; }
+      eq(seq[0].val, 127, `all-on: ch${ch} first tick-0 event is the 127 pin (hw default)`);
+      if (row[ch] === 0 && ch in authored0)
+        eq(seq.length, 2, `all-on: layer-0 ch${ch} keeps its authored tick-0 CC7=${authored0[ch]}`)
+          && eq(seq[1].val, authored0[ch], `all-on: ch${ch} authored ${authored0[ch]} applies after the pin`);
+      else
+        eq(seq.length, 1, `all-on: ch${ch} (layer ${row[ch]}) has exactly the injection (authored dropped)`);
+    }
+  }
+
+  // 3) game model, layer 2 disabled (mask bit1 clear): steady-state final value
+  //    at tick 0 per channel (authored-at-0 on layer-0 channels still wins)
+  {
+    const mask = 0x7F & ~(1 << 1);
+    const lc = new LayerConfig(3, mask, false);
+    const got = cc7Of(parseSmf(exportMidi(bytes, { layerConfig: lc })));
+    const at0 = got.filter((e) => e.tick === 0);
+    for (let ch = 0; ch < 16; ch++) {
+      const seq = at0.filter((e) => e.ch === ch);
+      const last = seq[seq.length - 1].val; // same-tick: last event wins
+      const want = row[ch] === 0 ? (ch in authored0 ? authored0[ch] : 127)
+                                 : ((mask >> (row[ch] - 1)) & 1 ? 127 : 0);
+      eq(last, want, `layer2-off: ch${ch} (layer ${row[ch]}) final tick-0 value ${want}`);
+    }
+  }
+
+  // 4) unknown song (row null): every channel is layer-0 -> 127 default pin,
+  //    ALL authored CC7 kept (drops nothing)
+  {
+    const lc = new LayerConfig(0, 0x7F, false);
+    check(lc.row === null, 'LayerConfig(0) has null row');
+    const got = cc7Of(parseSmf(exportMidi(bytes, { layerConfig: lc })));
+    eq(got.length, authored.length + 16, 'unknown song: authored CC7 all kept + 16 pins');
+    const at0 = got.filter((e) => e.tick === 0);
+    for (let ch = 0; ch < 16; ch++) {
+      const seq = at0.filter((e) => e.ch === ch);
+      eq(seq[0].val, 127, `unknown song: ch${ch} pinned to hw default 127`);
+      if (ch in authored0)
+        eq(seq[seq.length - 1].val, authored0[ch], `unknown song: ch${ch} authored ${authored0[ch]} still applies`);
+    }
+  }
+
+  // 5) authored mode: identical to baseline (no injection, no drops)
+  {
+    const lc = new LayerConfig(3, 0x7F, true);
+    const got = cc7Of(parseSmf(exportMidi(bytes, { layerConfig: lc })));
+    const base = cc7Of(parseSmf(exportMidi(bytes)));
+    deepEq(got.map((e) => [e.tick, e.ch, e.val]).sort(),
+           base.map((e) => [e.tick, e.ch, e.val]).sort(),
+           'authored mode: CC7 stream identical to baseline');
+  }
+
+  // 6) synthetic: authored CC7=0 at a LATER tick on a layer-0 channel —
+  //    the 127 pin at t=0 precedes it, authored 0 applies at its tick
+  {
+    const t = buildKdt([
+      // track 0: tempo T=104 (dv=51) then EOF
+      [0x00, 0xC7, 51, 0x00, 0xFF, 0x00],
+      // track 1: select ch2, CC7=0 at tick 1, note on at 2, keyoff at 100, EOF
+      [0x00, 0xC6, 0x02, 0x01, 0x87, 0x00, 0x00, 0x3C, 0x64, 98, 0xCA, 0x00, 0xFF, 0x00],
+    ]);
+    const lc = new LayerConfig(0, 0x7F, false); // unknown -> all layer-0
+    const got = cc7Of(parseSmf(exportMidi(t, { layerConfig: lc })));
+    const ch2 = got.filter((e) => e.ch === 2);
+    eq(ch2.length, 2, 'synthetic: ch2 has pin 127 + authored 0');
+    eq(ch2[0].tick, 0, 'synthetic: pin at tick 0');
+    eq(ch2[0].val, 127, 'synthetic: pin value 127');
+    check(ch2[1].tick > 0 && ch2[1].val === 0, `synthetic: authored 0 at later tick (got t=${ch2[1].tick} v=${ch2[1].val})`);
+  }
+}
+
 test1();
 test2();
 test2({ includeLoopMarkers: false }, 'no loop markers');
@@ -660,6 +787,7 @@ test2({ tempoMode: 'intended' }, 'intended tempo');
 test3();
 test4();
 test5();
+test6();
 
 console.log(`\n${failures === 0 ? 'ALL TESTS PASSED' : 'FAILURES: ' + failures} (${checks} checks)`);
 process.exit(failures === 0 ? 0 : 1);

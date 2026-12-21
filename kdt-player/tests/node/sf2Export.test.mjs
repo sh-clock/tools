@@ -50,10 +50,11 @@ function refParseVab(bytes) {
   const ps = dv.getUint16(18, true);
   const vs = dv.getUint16(22, true);
   const mvol = dv.getUint8(0x18);
+  const mpan = dv.getUint8(0x19);
   const progAtr = [];
   for (let p = 0; p < ps; p++) {
     const o = 0x20 + p * 16;
-    progAtr.push({ tones: dv.getUint8(o), mvol: dv.getUint8(o + 1) });
+    progAtr.push({ tones: dv.getUint8(o), mvol: dv.getUint8(o + 1), mpan: dv.getUint8(o + 4) });
   }
   const vagAtr = [];
   for (let i = 0; i < ps * 16; i++) {
@@ -70,7 +71,7 @@ function refParseVab(bytes) {
   const vbOff = 0xA20 + ps * 0x200;
   const sizes = [];
   for (let i = 0; i < vs; i++) sizes.push(dv.getUint16(vagTableOff + i * 2, true));
-  return { ps, vs, progAtr, vagAtr, sizes, vbOff, bytes };
+  return { ps, vs, mvol, mpan, progAtr, vagAtr, sizes, vbOff, bytes };
 }
 
 // Independent reference: SPU ADPCM decode (per WORKLOG "VAB format" section):
@@ -195,7 +196,8 @@ function refExpectedModel(vabBytes, { includeUnusedPrograms = false } = {}) {
       if (sampleRoot[z.sampleIndex] < 0)
         sampleRoot[z.sampleIndex] = Math.min(127, z.attr.center);
   const progMvol = selected.map(pr => vab.progAtr[pr.p].mvol);
-  return { programs: selected, samples, sampleRoot, vabMvol: vab.mvol, progMvol };
+  const progMpan2 = selected.map(pr => vab.progAtr[pr.p].mpan);
+  return { programs: selected, samples, sampleRoot, vabMvol: vab.mvol, vabMpan: vab.mpan, progMvol, progMpan2 };
 }
 
 // =====================================================================
@@ -426,15 +428,11 @@ function validateExportedModel(sf2, model, label, expectName) {
       const center = Math.min(127, a.center);
       const root = model.sampleRoot[exp.sampleIndex];
       assert.equal(g[58] ?? root, center, `${label}: root key (override or shdr)`);
-      const pan = Math.max(-500, Math.min(500, Math.round((a.pan - 64) * 500 / 63)));
-      assert.equal(g[17], pan, `${label}: pan`);
+      const pan = Math.max(-500, Math.min(500, Math.round(((Math.max(0, Math.min(127, model.vabMpan + model.progMpan2[pi] + a.pan - 128))) - 64) * 500 / 63)));
+      assert.equal(g[17], pan, `${label}: pan (vab+prog+vag mpan)`);
       // attenuation = tone vol × program mvol × VAB mvol (driver multiplies all 3)
-      const tAtten = a.vol <= 0 ? 1440 : (a.vol >= 127 ? 0 : Math.min(1440, Math.round(200 * Math.log10(127 / a.vol))));
-      const pMvol = model.progMvol[pi];
-      const pAtten = (pMvol > 0 && pMvol < 127) ? Math.round(200 * Math.log10(127 / pMvol)) : 0;
-      const vMvol = model.vabMvol;
-      const vAtten = (vMvol > 0 && vMvol < 127) ? Math.round(200 * Math.log10(127 / vMvol)) : 0;
-      const atten = Math.max(0, Math.min(1440, tAtten + pAtten + vAtten));
+      const attenOf = (v) => v <= 0 ? 1440 : (v >= 127 ? 0 : Math.min(1440, Math.round(200 * Math.log10(127 / v))));
+      const atten = Math.max(0, Math.min(1440, attenOf(a.vol) + attenOf(model.progMvol[pi]) + attenOf(model.vabMvol)));
       assert.equal(g[48], atten, `${label}: initialAttenuation (tone+prog+vab mvol)`);
       assert.equal(g[34], env.attack, `${label}: attackVolEnv`);
       assert.equal(g[36], env.decay, `${label}: decayVolEnv`);

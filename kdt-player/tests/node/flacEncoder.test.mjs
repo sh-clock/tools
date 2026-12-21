@@ -16,7 +16,8 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
@@ -326,9 +327,12 @@ section('>2 channels (independent subframes)');
 
 // ===========================================================================
 section('golden reference files (UFO.wav, C.wav, Z4.wav)');
+const GOLDEN_DIR = process.env.KDT_GOLD_DIR
+  ? resolve(process.env.KDT_GOLD_DIR)
+  : resolve(dirname(fileURLToPath(import.meta.url)), '../harness/golden');
 const GOLDEN = ['UFO.wav', 'C.wav', 'Z4.wav'];
 for (const g of GOLDEN) {
-  const path = `/home/z/work/ref/golden/${g}`;
+  const path = join(GOLDEN_DIR, g);
   let wav;
   try { wav = readWav(path); } catch (e) { ok(false, `read ${g}`, e.message); continue; }
   console.log(`  ${g}: ${wav.rate} Hz, ${wav.channels} ch, ${wav.pcm.length / wav.channels} samples`);
@@ -338,9 +342,9 @@ for (const g of GOLDEN) {
 // ===========================================================================
 section('compression levels 0-8 on C.wav (validity, size, monotonicity)');
 {
-  const wav = readWav('/home/z/work/ref/golden/C.wav');
+  const wav = readWav(join(GOLDEN_DIR, 'C.wav'));
   const wavFile = tmp('C.wav');
-  writeFileSync(wavFile, readFileSync('/home/z/work/ref/golden/C.wav'));
+  writeFileSync(wavFile, readFileSync(join(GOLDEN_DIR, 'C.wav')));
 
   const sizes = [];
   for (let lvl = 0; lvl <= 8; lvl++) {
@@ -380,7 +384,7 @@ section('compression levels 0-8 on C.wav (validity, size, monotonicity)');
 // ===========================================================================
 section('stereo decorrelation heuristic vs forced modes (C.wav, level 5)');
 {
-  const wav = readWav('/home/z/work/ref/golden/C.wav');
+  const wav = readWav(join(GOLDEN_DIR, 'C.wav'));
   const sizes = {};
   for (const mode of ['indep', 'ls', 'rs', 'ms']) {
     const f = encodeFlac(wav.pcm, wav.rate, wav.channels, { compression: 5, padding: 0, _forceMode: mode });

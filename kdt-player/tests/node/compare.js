@@ -5,6 +5,8 @@
 //        node tests/node/compare.js --all  (runs the standard golden set)
 
 import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { HwEngine } from '../../js/core/engine.js';
 import { detectSongSet, LayerConfig } from '../../js/core/layers.js';
 
@@ -60,8 +62,8 @@ function compare(kdtPath, vabPath, goldenPath, seconds) {
 }
 
 if (process.argv[2] === '--all') {
-  const SND = process.env.KDT_SND_DIR || '/home/z/work/PoC/input/SND';
-  const GOLD = process.env.KDT_GOLD_DIR || '/home/z/work/ref/golden';
+  const SND = process.env.KDT_SND_DIR || resolve(dirname(fileURLToPath(import.meta.url)), '../../../../PoC/input/SND');
+  const GOLD = process.env.KDT_GOLD_DIR || resolve(dirname(fileURLToPath(import.meta.url)), '../harness/golden');
   const set = process.argv[3] === '--quick'
     ? ['UFO', 'D2', 'C', 'E2', 'T', 'Z4', 'H2']
     : ['A2','B','B2','C','C2','D','D2','E','E2','F','F2','G','G2','H','H2','I','J','J2','K','K2','L','M','N','O','P','Q','R','S','T','T2','U','UFO','V','W2','X','Y','Z','Z2','Z3','Z4'];

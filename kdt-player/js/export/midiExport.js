@@ -339,7 +339,7 @@ export function exportMidi(kdtBytes, options = {}) {
   if (layerConfig) {
     const row = layerConfig.row || null;
     const mask = layerConfig.mask ?? 0x7F;
-    if (row && !layerConfig.authored) {
+    if (row && row.length >= 16 && !layerConfig.authored) {
       for (let i = 0; i < tracks.length; i++) {
         tracks[i].events = tracks[i].events.filter(
           (e) => !(e.type === 'cc' && e.ctrl === 7 && row[e.ch] !== 0));
@@ -357,6 +357,13 @@ export function exportMidi(kdtBytes, options = {}) {
         inject.push({ t: 0, type: 'cc', ch, ctrl: 7, val: (mask >> (v - 1)) & 1 ? 127 : 0 });
       }
       if (inject.length) tracks[0].events.unshift(...inject);
+    } else if (!layerConfig.authored) {
+      // No layer map (unknown song): every channel is effectively layer-0 —
+      // pin the libsd default CC7=127 (authored CC7 events still override).
+      const inject = [];
+      for (let ch = 0; ch < 16; ch++)
+        inject.push({ t: 0, type: 'cc', ch, ctrl: 7, val: 127 });
+      tracks[0].events.unshift(...inject);
     }
   }
 

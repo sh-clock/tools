@@ -56,15 +56,18 @@
 //    1:1 with instruments here); one instrument zone per tone.
 //  - A tone is usable when vag != 0, 1 <= vag <= vs and its key range is
 //    playable (min <= max after clamping both to 0..127). Tones referencing
-//    EMPTY VAGs (size < 16 bytes) are ALIASED to the next non-empty VAG:
-//    on hardware the start address is the cumulative sum of the size table,
-//    so an empty VAG n starts exactly where VAG n+1 starts — the voice plays
-//    the following VAG's ADPCM data (with ITS loop flags, which live in the
-//    data blocks). The alias reproduces this exactly: the zone points at the
-//    aliased VAG's sample while keeping the tone's own center/shift/ADSR.
-//    If every VAG from the referenced one to the last is empty, hardware
-//    plays past the VAB body (other SPU RAM) — not expressible; the tone is
-//    skipped (documented).
+//    EMPTY VAGs are ALIASED to the next non-empty VAG: on hardware the start
+//    address is the cumulative sum of the size table, so an empty VAG n starts
+//    exactly where VAG n+1 starts — the voice plays the following VAG's ADPCM
+//    data (with ITS loop flags, which live in the data blocks). The alias
+//    reproduces this exactly for size-0 VAGs: the zone points at the aliased
+//    VAG's sample while keeping the tone's own center/shift/ADSR.
+//    A VAG with size == 1 (8 bytes) is ALSO treated as empty (aliased): its
+//    hardware start sits 8 bytes before the next VAG, permanently misaligning
+//    the 16-byte ADPCM block grid — inexpressible in SF2 (documented
+//    approximation; no such VAG exists in the SH1 corpus). If every VAG from
+//    the referenced one to the last is empty, hardware plays past the VAB body
+//    (other SPU RAM) — not expressible; the tone is skipped (documented).
 //  - Multiple tones may reference the same VAG; each VAG is decoded once and all
 //    zones share one shdr sample. The first referencing tone (program/tone order)
 //    donates its center note as the sample's originalPitch; tones with a different
@@ -132,13 +135,16 @@
 //  - initialAttenuation from VagAtr.vol × ProgAtr.mvol × VabHdr.mvol (the driver
 //    multiplies all three into every note's volume: smf_io.c volume_calc/key_on
 //    l_vol = (vab mvol × seq vol × express × CC7) >> 14 × prog mvol × tone vol >> 14).
-//    vol = 0 -> 1440 cB (silence); each factor contributes round(200*log10(127/v)).
-//    mvol > 127 (e.g. 143, some programs) would need negative attenuation, which
-//    SF2 players clamp to 0 — clamped (documented ~1 dB loss). The sequence
-//    volume (SdSeqSetVol 39/127 steady state) is NOT baked: it belongs to the
-//    player/adapter, not the bank.
-//  - pan from VagAtr.pan (0..127, 64 = center): round((pan - 64) * 500 / 63),
-//    clamped to [-500, 500]. Program pan (ProgAtr.mpan) is not modeled.
+//    Each factor contributes volToAttenuation(v) = round(200*log10(127/v)) cB
+//    (v <= 0 → 1440 cB silence, v >= 127 → 0 cB). mvol > 127 (e.g. 143, some
+//    programs) would need negative attenuation, which SF2 players clamp to 0 —
+//    clamped (documented ~1 dB loss). The sequence volume (SdSeqSetVol 39/127
+//    steady state) is NOT baked: it belongs to the player/adapter, not the bank.
+//  - pan: the driver computes pan = VabHdr.mpan + ProgAtr.mpan + VagAtr.pan +
+//    CC10 − 0xC0 (clamped 0..0x7F; libsd volume_calc). The static part
+//    (CC10 = 64) is baked into the SF2 pan generator: (static − 64) × 500/63,
+//    clamped ±500. Runtime CC10 events still apply in the player. VagAtr key
+//    panning (mp.key_pan_22, the "wide" mode) is not modeled.
 //  - VagAtr.mode bit 2 (per-voice SPU reverb send) is not mapped; SF2
 //    reverbEffectsSend is not emitted (documented limitation).
 
@@ -234,6 +240,7 @@ function parseVab(bytes) {
       mpan: dv.getUint8(o + 4),
     };
   }
+  const vabMpan = dv.getUint8(0x19);   // VabHdr.pan (offset named mpan_1B in libsd)
 
   const numVagAtr = ps * 16;
   const vagTableOff = 0x820 + ps * 0x200;
@@ -268,7 +275,7 @@ function parseVab(bytes) {
     vagOffsets[i + 1] = vagOffsets[i] + sizes[i] * 8;
   }
 
-  return { ps, vs, mvol, progAtr, vagAtr, sizes, vagOffsets, vbOff, bytes };
+  return { ps, vs, mvol, mpan: vabMpan, progAtr, vagAtr, sizes, vagOffsets, vbOff, bytes };
 }
 
 // =====================================================================
@@ -405,17 +412,23 @@ function volToAttenuation(vol) {
 // Per-zone attenuation = tone volume × program volume × VAB master volume
 // (the driver multiplies all three: l_vol = mvol_18 × master_538 × express ×
 // mvol_3) × pvol_10; then × tvol_11 >> 14 — smf_io.c volume_calc/key_on).
-// mvol > 127 (e.g. 143 on some T.VAB programs) would need NEGATIVE attenuation,
-// which SF2 players clamp to 0 — clamped here too (documented ~1 dB loss).
+// volToAttenuation handles all edge cases uniformly: 0 (or less) = silence
+// (1440 cB, matching the hardware: a muted program/volume multiplies to 0),
+// >= 127 = unity. mvol > 127 would need negative attenuation — clamped to 0.
 function zoneAttenuation(vabMvol, progMvol, toneVol) {
   const a = volToAttenuation(toneVol)
-    + progAtten(progMvol)
-    + progAtten(vabMvol);
+    + volToAttenuation(progMvol)
+    + volToAttenuation(vabMvol);
   return Math.max(0, Math.min(ATTEN_MAX, a));
 }
-function progAtten(mvol) {
-  if (mvol <= 0 || mvol >= 127) return 0;
-  return Math.round(200 * Math.log10(127 / mvol));
+
+// Static pan (CC10 = 64) per the driver: vab_mpan + prog_mpan + vag_pan − 0x80,
+// clamped to the driver's 0..0x7F pan range (libsd volume_calc).
+function zonePanCents(vabMpan, progMpan, vagPan) {
+  let pan = vabMpan + progMpan + vagPan - 0x80;
+  if (pan < 0) pan = 0;
+  if (pan > 0x7F) pan = 0x7F;
+  return panToSf2(pan);
 }
 
 function panToSf2(pan) {
@@ -665,7 +678,7 @@ export function exportSf2(vabBytes, options = {}) {
       if (center !== sampleRoot[z.sampleIndex]) {
         igen.u16(GEN.OVERRIDING_ROOT_KEY); igen.i16(center); igenCount++;
       }
-      igen.u16(GEN.PAN); igen.i16(panToSf2(attr.pan)); igenCount++;
+      igen.u16(GEN.PAN); igen.i16(zonePanCents(vab.mpan, vab.progAtr[p].mpan, attr.pan)); igenCount++;
       igen.u16(GEN.INITIAL_ATTENUATION);
       igen.i16(zoneAttenuation(vab.mvol, vab.progAtr[p].mvol, attr.vol)); igenCount++;
       igen.u16(GEN.ATTACK_VOLENV); igen.i16(env.attack); igenCount++;
