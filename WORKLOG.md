@@ -212,3 +212,54 @@ Two bugs were found and fixed during verification (both caught by the golden com
 Golden set + C harness live in /home/z/work/ref (sandbox); goldens are reproducible:
   gcc ... kdt_ref main.c sh_spu.c libspu_shim.c libapi_shim.c libsd/*.c
   ./kdt_ref <KDT> <VAB> 6 golden/<name>.wav
+
+## FORMAT SPECS FOR EXPORT MODULES (agent reference — verified data)
+
+### KDT1 format (verified against real files + decomp readheader/readtrack2)
+- 0x00 "KDT1" (or "KDT " — then track data starts at 0x50 with a 32-entry size table)
+- 0x04 u32 file size, 0x08 u32 tickdiv (SH1 BGM: 480), 0x0C u32 track count (≤32)
+- 0x10 u16 trackSizes[trackCount] (KDT1); track n data at 0x10 + 2*trackCount + Σ sizes[0..n)
+- Track events (readtrack2), delta times are varint (7-bit groups, high bit = continue):
+  - byte < 0x80: note-on, next byte = velocity (0 → note-off). Running "status" = last note.
+  - 0x80|0x46 c: channel select (c & 0xF)
+  - 0x80|0x47 c: tempo — internal tempo increment = (c*2)+2
+  - 0x80|0x48 c: pitch bend (c & 0x7F, center 0x40; value → pitch_bend(chan, 0, c))
+  - 0x80|0x49 c: program change (c & 0x7F)
+  - 0x80|0x4A: note-off (last note), continues chain (returns 0)
+  - 0x80|0x4B: note-off (last note), next event follows immediately (returns 1: NO delta read)
+  - 0x80|0x7F c: end of track
+  - other 0x80|x c: control change (0xB0) with controller (x & 0x7F), value (c & 0x7F)
+- NOTE the subtlety in the driver: after events that "return 1" (0x4B, or any event whose
+  data byte has bit 7 set), the next event fires on the SAME tick (no delta is read).
+- Internal timing: delta ticks fire at rate = 577.8704 Hz × tempoInc/256; tickdiv→internal
+  conversion (delta_time_conv): 480→(Δ+rem)/4 rem&3, 96→×5/4 rem&3, 48→×10/4 rem&3,
+  192/240→÷2 rem&1, 288/360→÷3, 384→÷4 rem&3, 768/960→÷8 rem&7. 480 → 120 internal/quarter.
+- Actual quarter-note duration for tempo increment T: 120×256/(577.8704×T) seconds.
+  For MIDI export use us_per_quarter = round(60e6 × 120 × 256 / (577.8704 × T)).
+- Loop markers: CC 0x63=0x14 0x14 (loop start), CC 0x63=0x14 0x1E (loop end),
+  CC 0x06=0x7F sets loop count (127 = infinite). MIDI export: emit as MIDI markers or
+  translate to a single loop using CC 116/117 convention (see README).
+
+### VAB format (verified: VabHdr 32B, ProgAtr[128] @0x20 16B, VagAtr[256] @0x820 32B)
+- VabHdr: form 'pBAV'(u32 LE 0x56414270), ver, id, fsize, r0, ps, ts, vs, mvol, pan @24/25
+- ProgAtr: tones@0, mvol@1, prior@2, mode@3, mpan@4, reserved0@5, attr@6(s16)...
+- VagAtr: prior@0, mode@1, vol@2, pan@3, center@4 (root key), shift@5 (root fine-tune,
+  units of 1/128 semitone = 0.78125 cents), min@6, max@7 (key range), vibW@8, vibT@9,
+  porW@10, porT@11, pbmin@12, pbmax@13, adsr1@16(u16), adsr2@18(u16), prog@20, vag@22
+- VAG sizes table: u16[vs] at 0x820 + ps*0x200 (sizes in 8-byte units; VAG N's offset =
+  8 × Σ sizes[0..N)). VAG index in VagAtr.vag is 1-based (0 = unused tone).
+- VB (ADPCM data) starts at 0xA20 + ps*0x200 in the .VAB file.
+- ADPCM blocks: 16 bytes = [shift_filter, flags, 14 data bytes]; shift = low nibble
+  (13-15→9), filter = (byte>>4)&7 (clamped 4); flags bit0=loop_end, bit1=loop_repeat,
+  bit2=loop_start. Decode: s16(nibble<<12)>>shift; hist = hist*filter_pos[n]>>6 etc.
+  (filters pos [0,60,115,98,122], neg [0,0,-52,-55,-60]); 28 samples per block.
+- SPU ADSR (adsr1/adsr2 raw): SL=adsr1&0xF, DR=(adsr1>>4)&0xF, AR=(adsr1>>8)&0x7F,
+  AExp=adsr1>>15, RR=(adsr2>>0)&0x1F, RExp=(adsr2>>5)&1, SR=(adsr2>>6)&0x7F,
+  SDir=(adsr2>>14)&1, SExp=(adsr2>>15)&1. Rate semantics (swanstation ADSR table):
+  rate<48: step=(7-(rate&3))<<(11-(rate>>2)) per sample (attack), -(8+(0-rate&3... see
+  kdt-player/js/core/spu.js adsrTable); rate≥48: step=±(7|8∓rate&3) every 1<<(rate>>2-11)
+  samples. Envelope range 0..0x7FFF, 44100 Hz.
+- SF2 mapping: sample = decoded VAG PCM16 44.1k; rootKey=center; fineTune=round(shift*100/128)
+  clamped ±99; keyRange=min..max; loop from loop_start block to loop_end block (sample
+  offsets in decoded samples); initialAttenuation from vol/pan per SF2 spec; ADSR →
+  timecents (see agent task); instrument per program, 16 zones max.
