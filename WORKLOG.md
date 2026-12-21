@@ -217,14 +217,44 @@ VERIFIED after fixes: 40/40 songs byte-identical JS vs corrected C (6s each,
 `scripts/regen_goldens.sh`). Demo files (B2/C/T pairs in upload/, md5-identical to game
 files) verified over 10s.
 
-#### Modern engine replacement (in progress)
-- spessasynth_lib 4.4.x + spessasynth_core (Apache-2.0) cloned, built: self-contained ESM
-  bundle (esbuild) + official worklet processor. Integration: VAB→SF2 (our fixed exporter)
-  + KDT→MIDI (game tempo + loop markers, SpessaSynth detects "loopStart"/"loopEnd" markers)
-  → WorkletSynthesizer + Sequencer (realtime) / startOfflineRender (export).
-- Velocity: driver scales note volume LINEARLY (vel/127, smf_io.c l_vol×velo>>7).
-  SpessaSynth velocity curve measured empirically (see below).
-- Master gain for modern mode: seq vol 39/127 (game loudness) applied at the adapter.
+#### Modern engine replacement (COMPLETE — session 3)
+- **Engine**: spessasynth_lib 4.4.x + spessasynth_core (Apache-2.0). Vendored:
+  `js/vendor/spessasynth_lib.bundle.js` (esbuild, self-contained, lib+core entry,
+  inline license comments) + `js/vendor/spessasynth_processor.min.js` (official
+  worklet build) + `SPessaSynth-LICENSE.txt`.
+- **js/audio/modernSpessa.js**: ModernSpessaPlayer (realtime: WorkletSynthesizer +
+  Sequencer, loopCount=Infinity, note events → visualizer, master gain = user ×
+  39/127 game seq vol) + renderModernOffline (SpessaSynthProcessor.process loop,
+  Node-safe, used for exports and tests). Replaced the old custom WebAudio engine
+  (modernEngine.js deleted).
+- **Conversion chain**: VAB→SF2 (fixed exporter) + KDT→MIDI (game tempo, loop
+  markers — SpessaSynth detects "loopStart"/"loopEnd") driven by SpessaSynth.
+- **Velocity**: driver is LINEAR (vel/127); SpessaSynth measured square-law
+  ((vel/127)², R²>0.999 on our SF2s) → pre-warp v'=√(127·v) in the modern bake
+  (exportMidi option velocityWarp:'linear'; exported .mid keeps raw velocities).
+- **Layer baking**: exportMidi option layerConfig — layer channels' authored CC7
+  dropped, steady-state 127/0 injected at t=0; layer-0 channels untouched.
+- **SF2 attenuation**: now bakes VagAtr.vol × ProgAtr.mvol × VabHdr.mvol (all three
+  multiply in the driver's volume_calc/key_on); mvol>127 clamped (SF2 can't go
+  negative; ~1 dB, documented).
+- **UI**: channel-slider strip replaced by the per-song layer panel (Base row +
+  Layer 1..7 toggles from g_Sd_SongLayerChannels; unknown songs → authored);
+  authored (raw) mode; single play/pause transport; engine choice applies to
+  audio exports; VLM-audited layout fixes (sticky header removed, voices-canvas
+  label/bars separation, dropdown truncation).
+- **Tests**: tests/node/modernSpessa.test.mjs (renders, layer baking, loop
+  continuity past nominal duration, velocity warp math, seq-vol constant).
+  Full suite: compare 40/40 + demos, sf2Export 90/90 (349 TSF notes),
+  midiExport 4339 checks, FLAC 491 (reference flac 1.4.3 built from source at
+  ~/.local), MP3 48, modernSpessa ALL PASS.
+- **Browser (agent-browser, trusted clicks)**: all 3 demo pairs load; HW play
+  (audible, layer model verified live: B2 ch0=authored 0, ch6-8=127 L1, ch1-5
+  L2 toggle verified, ch9+=default); Modern play/pause/resume (voices, notes,
+  audible analyser); layer toggle rebuild; next-track; ALL 5 export formats
+  validated from the browser downloads (MIDI MThd/11 tracks/480ppq, SF2 RIFF,
+  WAV, FLAC fLaC 44.1k, MP3 0xFFFB sync). Zero page errors.
+- VLM visual audits: 3 rounds; final verdict: layout/viz/layers/exports clean,
+  transport ambiguity fixed (single-action button).
 
 ### 2026-12-21 (agent: main)
 - Cloned PoC + tools repos; verified all reference sources above against real game data.
