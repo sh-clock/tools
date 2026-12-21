@@ -227,6 +227,55 @@ Full battery after all fixes: compare 40/40 byte-identical; sf2Export 90/90 + Te
 midiExport 4450 checks (TEST 6 incl. authored pins); driverCheck all-tracks; FLAC 491;
 MP3 48; modernSpessa ALL.
 
+### 2026-12-21 (session 5, part 3: audit round D/E — test-quality hardening, all findings fixed)
+
+Agents D (test infrastructure) and E (session-5 code re-audit) ran on 4751b31.
+
+**Agent E verdict: session-5 changes correct and race-free (0 CRITICAL / 0 MAJOR / 1 MINOR / 6 INFO).**
+Every load/destroy interleaving traced: synth torn down exactly once; no cancellation can reach
+main.js' catch (no bogus "Modern engine failed" toast); deferred teardown touches only its own
+instance. Authored/unknown pins, pan/attenuation model, and layer toggle fix all verified vs
+decomp + live behavior. Pan/attenuation test validation is mirror-based but independently
+re-verified against the decomp (agent E finding 7).
+
+**Agent D verdict: suite trusted to fail loudly, with carve-outs — all fixed below.**
+Fixes shipped this round (commit follows):
+1. compare.js: zero-length/truncated golden now FAILS loudly (was silently PASSING —
+   compared min(js,golden) samples, an empty golden compared nothing).
+2. sf2 Test 4: C compiler now REQUIRED (was a silent "SKIPPED" note); dead fluidsynth
+   branch (zero checks) removed; every tsf result must match a manifest entry
+   (assert.notEqual undefined — was silently skipping); added audible/expectedAudible
+   final assert (now "308/308").
+3. sf2 Test 1: the `if (a > b) assert(a >= b)` tautology replaced with the unconditional
+   unused-superset assert.
+4. modernSpessa Test 4: the velocity-warp "check" was a pure math identity (never touched
+   the implementation) — rewritten to parse the actual exported SMFs and verify
+   v'=round(sqrt(127*v)) on EVERY real note (612 notes, B2 round-trip) + note/channel
+   preservation.
+5. mp3Export: ffmpeg now REQUIRED (was a silent "SKIPPED" note — 48 checks could pass
+   with only a sync-byte check). FLAC/tsf/ffmpeg policy now consistent: reference tools
+   must be present.
+6. midiExport eq/deepEq: expected/actual were SWAPPED in failure messages; deepEq
+   documented as NaN/null-collapse trap. TEST 6 part 6 comment off-by-one fixed
+   (keyoff@99, note-on@1).
+7. Dead code: engine.channelState() deleted (orphaned by the updateChannelsUI removal;
+   agent E finding 2 — browser debugging now uses libsd.smf_midi directly, as
+   tests/browser/rapid-next.sh does). compare.js FAIL-path dead HwEngine removed.
+8. destroy() never-settling-worklet case documented in the code (agent E finding 1).
+9. NEW tests/browser/rapid-next.sh: automated browser regression for the two session-5
+   races (destroy mid-load + live layer toggles) — Node cannot cover AudioWorklet;
+   agent-browser trusted clicks provide real user activation (synthetic el.click()
+   leaves the AudioContext suspended — noted in WORKLOG part 2). PASSING.
+
+Also: false-positive lesson — `[manifest]` etc. display as `anifest]` through some
+terminal/grep paths (the `[m` sequence); hexdump before believing "corrupt" code (verified
+twice this session). Agent D's helper-semantics table (assert.equal NaN/undefined silent
+passes) recorded here for future test writers.
+
+Full battery: compare 40/40; sf2Export 90/90 + 3b + 4 (308/308); midiExport 4450;
+driverCheck all-tracks; FLAC 491; MP3 48; modernSpessa ALL (612-note warp);
+rapid-next.sh PASS. All syntax checks green.
+
 ### 2026-12-21 (session 5: recovered crashed session's in-flight export batch + hardened tests)
 
 Sandbox crashed mid-edit in the previous session; the uncommitted working tree held a coherent

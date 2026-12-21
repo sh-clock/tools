@@ -558,8 +558,10 @@ function main() {
     const modelUnused = refExpectedModel(vab, { includeUnusedPrograms: true });
     const sf2Unused = exportSf2(vab, { name, includeUnusedPrograms: true });
     validateExportedModel(parseSf2(sf2Unused), modelUnused, `${f} [unused]`, name);
-    if (modelUnused.programs.length > model.programs.length)
-      assert.ok(modelUnused.programs.length >= model.programs.length, 'unused superset');
+    // unused-programs export must be a superset of the default export
+    // (unconditional — the old `if (a > b) assert(a >= b)` could never fail)
+    assert.ok(modelUnused.programs.length >= model.programs.length,
+      `${f}: unused-programs model must be a superset of the default model`);
 
     const out = join(tmp, f.replace(/\.VAB$/i, '') + '.sf2');
     writeFileSync(out, sf2);
@@ -716,64 +718,58 @@ function main() {
 
   // ---------- Test 4: third-party player ----------
   console.log('\n--- Test 4: third-party SF2 player validation ---');
-  let fluidsynth = null;
-  try { fluidsynth = execFileSync('which', ['fluidsynth'], { encoding: 'utf8' }).trim(); } catch { }
-  if (fluidsynth) {
-    console.log(`fluidsynth found at ${fluidsynth} (MIDI render spot-check)`);
-    // Render a MIDI through every exported SF2 if a MIDI file is available.
-  } else {
-    console.log('fluidsynth: NOT PRESENT on this system (noted, per task).');
-  }
-
+  // TinySoundFont (vendored tsf.h, built by the C checker) is the reference
+  // player for this suite — like the flac CLI it must be PRESENT; a missing
+  // C compiler is a loud failure, not a silent skip.
   let cc = null;
   for (const c of ['cc', 'gcc', 'clang']) {
     try { cc = execFileSync('which', [c], { encoding: 'utf8' }).trim(); break; } catch { }
   }
-  if (!cc) {
-    console.log('No C compiler available — TinySoundFont check SKIPPED.');
-  } else {
-    const bin = join(tmp, 'sf2_tsf_check');
-    execFileSync(cc, ['-O2', '-o', bin, join(HERE, 'sf2_tsf_check.c'), '-lm']);
-    const manifest = join(tmp, 'manifest.txt');
-    const lines = [];
-    for (const e of exported) {
-      const sf2 = parseSf2(e.sf2);
-      for (let pi = 0; pi < e.model.programs.length; pi++) {
-        const pr = e.model.programs[pi];
-        if (pr.zones.length === 0) continue;
-        const a = pr.zones[0].attr;
-        const key = Math.max(Math.min(127, a.min), Math.min(Math.min(127, a.max), Math.min(127, a.center)));
-        lines.push(`${e.path}\t${pi}\t${key}\t1.0\t${a.vol > 0 ? 1 : 0}`);
-      }
+  assert.ok(cc, 'Test 4 requires a C compiler (cc/gcc/clang) to build the TinySoundFont checker — not found');
+  const bin = join(tmp, 'sf2_tsf_check');
+  execFileSync(cc, ['-O2', '-o', bin, join(HERE, 'sf2_tsf_check.c'), '-lm']);
+  const manifest = join(tmp, 'manifest.txt');
+  const lines = [];
+  for (const e of exported) {
+    const sf2 = parseSf2(e.sf2);
+    for (let pi = 0; pi < e.model.programs.length; pi++) {
+      const pr = e.model.programs[pi];
+      if (pr.zones.length === 0) continue;
+      const a = pr.zones[0].attr;
+      const key = Math.max(Math.min(127, a.min), Math.min(Math.min(127, a.max), Math.min(127, a.center)));
+      lines.push(`${e.path}\t${pi}\t${key}\t1.0\t${a.vol > 0 ? 1 : 0}`);
     }
-    writeFileSync(manifest, lines.map(l => {
-      const [p, pi, k, v, aud] = l.split('\t');
-      return `${p}\t${pi}\t${k}\t${v}`;
-    }).join('\n') + '\n');
-    const out = execFileSync(bin, [manifest], { encoding: 'utf8' });
-    const res = [];
-    for (const line of out.trim().split('\n')) {
-      const m = line.match(/^RES (\S+) (\d+) (\d+) (-?\d+) (\d+) (\S+)$/);
-      if (m) res.push({ path: m[1], preset: +m[2], key: +m[3], noteon: +m[4], voices: +m[5], peak: +m[6] });
-    }
-    assert.equal(res.length, lines.length, 'tsf produced a result line per manifest entry');
-    let audible = 0;
-    const expect = new Map(lines.map(l => {
-      const [p, pi, , , aud] = l.split('\t');
-      return [`${p}:${pi}`, aud === '1'];
-    }));
-    for (const r of res) {
-      assert.equal(r.noteon, 1, `tsf note_on ok: ${r.path} preset ${r.preset}`);
-      assert.ok(r.voices >= 1, `tsf voice active: ${r.path} preset ${r.preset}`);
-      const wantAudible = expect.get(`${r.path}:${r.preset}`);
-      if (wantAudible) {
-        assert.ok(r.peak > 0, `tsf audible render: ${r.path} preset ${r.preset} (peak=${r.peak})`);
-        audible++;
-      }
-    }
-    console.log(`Test 4 PASS: TinySoundFont loaded ${exported.length} SF2s, played ` +
-      `${res.length} notes, ${audible} expected-audible presets all produced sound`);
   }
+  writeFileSync(manifest, lines.map(l => {
+    const [p, pi, k, v] = l.split('\t');
+    return `${p}\t${pi}\t${k}\t${v}`;
+  }).join('\n') + '\n');
+  const out = execFileSync(bin, [manifest], { encoding: 'utf8' });
+  const res = [];
+  for (const line of out.trim().split('\n')) {
+    const m = line.match(/^RES (\S+) (\d+) (\d+) (-?\d+) (\d+) (\S+)$/);
+    if (m) res.push({ path: m[1], preset: +m[2], key: +m[3], noteon: +m[4], voices: +m[5], peak: +m[6] });
+  }
+  assert.equal(res.length, lines.length, 'tsf produced a result line per manifest entry');
+  let audible = 0, expectedAudible = 0;
+  const expect = new Map(lines.map(l => {
+    const [p, pi, , , aud] = l.split('\t');
+    return [`${p}:${pi}`, aud === '1'];
+  }));
+  for (const r of res) {
+    assert.equal(r.noteon, 1, `tsf note_on ok: ${r.path} preset ${r.preset}`);
+    assert.ok(r.voices >= 1, `tsf voice active: ${r.path} preset ${r.preset}`);
+    const wantAudible = expect.get(`${r.path}:${r.preset}`);
+    assert.notEqual(wantAudible, undefined, `tsf result matches a manifest entry: ${r.path} preset ${r.preset}`);
+    if (wantAudible) {
+      expectedAudible++;
+      assert.ok(r.peak > 0, `tsf audible render: ${r.path} preset ${r.preset} (peak=${r.peak})`);
+      audible++;
+    }
+  }
+  console.log(`Test 4 PASS: TinySoundFont loaded ${exported.length} SF2s, played ` +
+    `${res.length} notes, ${audible}/${expectedAudible} expected-audible presets all produced sound`);
+  assert.equal(audible, expectedAudible, 'every expected-audible preset produced sound');
 
   // ---------- wrap up ----------
   const dt = (performance.now() - t0) / 1000;

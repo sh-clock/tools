@@ -177,19 +177,6 @@ export class HwEngine {
   get tempo() { return this.libsd.SdGetTempo(this.slot); }
   get beat() { return this.libsd.SdGetSeqBeat(this.slot); }
 
-  /** Channel state snapshot for the UI. */
-  channelState() {
-    const out = [];
-    for (let ch = 0; ch < 16; ch++) {
-      const m = this.libsd.smf_midi[ch];
-      out.push({
-        prog: m.prog_no_0, vol: m.mvol_3, pan: m.pan_1, express: m.express_5,
-        mod: m.mod_2, bend: m.pbend_7, pedal: m.pedal_6,
-      });
-    }
-    return out;
-  }
-
   /** Voice state snapshot for the UI. */
   voiceState() {
     const out = [];

@@ -48,13 +48,16 @@ function check(cond, msg) {
   if (!cond) { failures++; console.error(`FAIL: ${msg}`); }
 }
 function eq(a, b, msg) {
+  // a = actual, b = expected (message order: expected first, then actual)
   checks++;
-  if (a !== b) { failures++; console.error(`FAIL: ${msg}: expected ${JSON.stringify(a)} got ${JSON.stringify(b)}`); }
+  if (a !== b) { failures++; console.error(`FAIL: ${msg}: expected ${JSON.stringify(b)} got ${JSON.stringify(a)}`); }
 }
 function deepEq(a, b, msg) {
+  // a = actual, b = expected (JSON equality; NaN/null collapse is a known trap —
+  // do not use it for float fields)
   checks++;
   const sa = JSON.stringify(a), sb = JSON.stringify(b);
-  if (sa !== sb) { failures++; console.error(`FAIL: ${msg}\n  expected: ${sa.slice(0, 400)}\n  actual:   ${sb.slice(0, 400)}`); }
+  if (sa !== sb) { failures++; console.error(`FAIL: ${msg}\n  expected: ${sb.slice(0, 400)}\n  actual:   ${sa.slice(0, 400)}`); }
 }
 const sha256 = (u8) => createHash('sha256').update(u8).digest('hex');
 
@@ -774,7 +777,7 @@ function test6() {
     const t = buildKdt([
       // track 0: tempo T=104 (dv=51) then EOF
       [0x00, 0xC7, 51, 0x00, 0xFF, 0x00],
-      // track 1: select ch2, CC7=0 at tick 1, note on at 2, keyoff at 100, EOF
+      // track 1: select ch2@0; delta 1 -> CC7=0@1; delta 0 -> note-on(60,100)@1; delta 98 -> keyoff@99; EOF
       [0x00, 0xC6, 0x02, 0x01, 0x87, 0x00, 0x00, 0x3C, 0x64, 98, 0xCA, 0x00, 0xFF, 0x00],
     ]);
     const lc = new LayerConfig(0, 0x7F, false); // unknown -> all layer-0

@@ -158,6 +158,10 @@ export class ModernSpessaPlayer {
     // resolved by the worklet — NOT rejected), then the synth is torn down.
     // Destroying mid-addSoundBank instead makes SpessaSynth reject every
     // pending response waiter -> unhandled promise rejections (page errors).
+    // If the worklet never settles (pathological hang) the deferred teardown
+    // never runs — a bounded CPU leak only: audio is already silent (master
+    // disconnected, voices killed by stop()) and the page/context teardown
+    // reclaims the node.
     try { this.master.disconnect(); } catch (e) { /* noop */ }
     try { this.analyser.disconnect(); } catch (e) { /* noop */ }
     const inFlight = this._loadInFlight;

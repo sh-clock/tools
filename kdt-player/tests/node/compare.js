@@ -42,7 +42,14 @@ function compare(kdtPath, vabPath, goldenPath, seconds) {
   eng.play();
   const out = eng.renderSeconds(seconds);
 
-  const n = Math.min(out.length, golden.length);
+  // Golden must cover the full JS render — a zero-length or truncated golden
+  // would otherwise compare nothing and silently PASS (audit agent D finding 2).
+  if (golden.length === 0)
+    return { ok: false, reason: 'golden is empty (0 samples)' };
+  if (golden.length < out.length)
+    return { ok: false, reason: `golden truncated (${golden.length} < ${out.length} samples)` };
+
+  const n = out.length;
   let firstDiff = -1, diffCount = 0, maxDelta = 0;
   for (let i = 0; i < n; i++) {
     if (out[i] !== golden[i]) {
@@ -72,10 +79,7 @@ if (process.argv[2] === '--all') {
     const r = compare(`${SND}/${name}.KDT`, `${SND}/${name}.VAB`, `${GOLD}/${name}.wav`, 6);
     if (r.ok) { console.log(`PASS ${name}: ${r.jsLen} samples identical`); pass++; }
     else {
-      console.log(`FAIL ${name}: first diff @${r.firstDiff} (frame ${Math.floor(r.firstDiff / 2)} = ${(r.firstDiff / 2 / 44100).toFixed(3)}s) diffs=${r.diffCount} maxDelta=${r.maxDelta} js=${r.jsSample} gold=${r.goldSample}`);
-      // dump around the diff for debugging
-      const eng = new HwEngine();
-      // (write diff context)
+      console.log(`FAIL ${name}: ${r.reason || `first diff @${r.firstDiff} (frame ${Math.floor(r.firstDiff / 2)} = ${(r.firstDiff / 2 / 44100).toFixed(3)}s) diffs=${r.diffCount} maxDelta=${r.maxDelta} js=${r.jsSample} gold=${r.goldSample}`}`);
     }
   }
   console.log(`${pass}/${set.length} passed`);

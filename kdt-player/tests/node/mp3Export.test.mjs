@@ -99,6 +99,13 @@ function which(bin) {
 }
 
 const ffmpegPath = which('ffmpeg');
+if (!ffmpegPath) {
+  // ffmpeg is the reference decoder for this suite — like the flac CLI it
+  // must be PRESENT; a missing decoder is a loud failure, not a silent skip
+  // (audit agent D finding 4).
+  console.error('FATAL: no ffmpeg on PATH — the MP3 decode verification requires it');
+  process.exit(1);
+}
 const tmpDir = mkdtempSync(join(tmpdir(), 'kdt-mp3-'));
 
 // =============================================================== 1. surface ==
@@ -147,8 +154,6 @@ if (ffmpegPath) {
       `${kbps} kbps: decoded as ${d.wav.channels}ch @ ${d.wav.sampleRate} Hz (expected 2 @ 44100)`
     );
   }
-} else {
-  console.log('\n== decode verification ==\n  SKIPPED: no ffmpeg/mpg123/lame decoder available; structural validation only.');
 }
 
 // ============================================================= 3. mono test ==
