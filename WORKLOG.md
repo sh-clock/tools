@@ -165,6 +165,51 @@ SdSetMVol; PsyQ SpuInit default main volume = 0x3FFF? → VERIFY (see Open Quest
 
 ## CHANGE LOG
 
+### 2026-12-21 (session 5: recovered crashed session's in-flight export batch + hardened tests)
+
+Sandbox crashed mid-edit in the previous session; the uncommitted working tree held a coherent
+export-accuracy batch. Recovered, verified every claim against the real decomp, completed the
+interrupted edit, added the missing test coverage, and shipped it.
+
+**Verified against real source BEFORE shipping (evidence: /home/z/work/ref/silent-hill-decomp):**
+- Pan chain: smf_io.c:277 volume_calc `pan = vab_h.mpan_1B + ppan_12 + tpan_13 + mp->pan_1 - 0xC0`
+  clamped 0..0x7F; defaults smf_io.c:700-705 (CC7=127, CC10=64, expression=127). key_on
+  (smf_snd.c:1469) uses the same chain with CC10 at its default. CC10=0 -> pan_1=1 quirk
+  (smf_io.c:1561) confirmed ported (libsd.js case 0xA).
+- Volume: multiplicative chain (any factor 0 -> silence): key_on smf_snd.c:1473+ and
+  volume_calc smf_io.c:305+. mvol=0 must be SILENCE in exports.
+
+**Shipped (commit e50f56e):**
+1. sf2Export.js: zonePanCents() bakes the full static driver pan (vab.mpan + prog.mpan +
+   vag.pan - 0x80, clamp 0..0x7F; CC10=64 static part — runtime CC10 still applies in players).
+   Was: vag.pan only. volToAttenuation() now uniform: v<=0 -> 1440 cB SILENCE (was: prog/vab
+   mvol=0 exported at FULL VOLUME — latent bug); v>=127 -> 0. VAG size==1 (8 bytes) also
+   aliased to next non-empty VAG (start address sits 8 bytes before next VAG — misaligned
+   16-byte block grid inexpressible in SF2; 0 such VAGs in SH1 corpus — pure robustness).
+2. midiExport.js: unknown songs (LayerConfig row=null) now pin hw-default CC7=127 on all 16
+   channels at t=0 (libsd mvol_3 init=127; GM/SF2 players default CC7=100). Known songs
+   already pinned layer-0 channels (session 4). row.length>=16 guard added.
+3. tests/sf2Export.test.mjs: reference model LATENT BUG FIXED — refParseVab never returned
+   mvol/mpan, so the old test silently expected 0 attenuation/pan contribution from the VAB
+   header level (undefined -> false branches). Now validates the full driver chains on all
+   90 VABs (pan + attenuation per zone).
+4. tests/midiExport.test.mjs: NEW TEST 6 — layer baking (85 checks): baseline verbatim, all-on
+   (16 pins + kept authored-at-0 on layer-0 chs, ORDER: pin first), layer-off mask final
+   values, unknown-song pins + authored kept, authored-mode == baseline, synthetic late-CC7
+   ordering. B2 ground truth re-established via the validated walker: B2 authors CC7=0 on
+   ch0..8 at tick 0 (the WORKLOG session-3 note "ch0=43, ch1=79, ch6=64" was WRONG — those
+   were expression (CC11) values misread by a buggy ad-hoc scanner; the test walker is
+   authoritative, driverCheck-validated). C authors CC7=110 on all 16 chs (set 4 = all
+   layer-0); T authors CC7 on ch0..6 (set 29: ch1-5 = layers 1-5).
+5. All test runners: sandbox-proof paths (KDT_SND_DIR/KDT_GOLD_DIR env + repo-relative
+   defaults; the old /home/z/work/* hardcodes died with every sandbox wipe). Reference
+   flac 1.4.3 rebuilt from source (xiph.org) at ~/flac-local.
+
+**Full battery after recovery:** compare 40/40 byte-identical; sf2Export 90/90 (strict pan/
+atten now LIVE); midiExport 4424 checks (incl. TEST 6); driverCheck all-files all-tracks;
+FLAC 491; MP3 48; modernSpessa ALL. modernSpessa passes layerConfig through the same
+exportMidi path (row=null -> same pins; realtime + offline render consistent).
+
 ### 2026-12-21 (session 4: parallel audit round — 6 more bugs found & fixed)
 
 Agents A (SPU core) + B (modern engine) audited the session-3 work. Findings and fixes:
