@@ -331,3 +331,41 @@ overall-win + best-level-≥5 assertions. 491/491 PASS.
 
 FINAL STATE: 40/40 golden byte-identity (with CORRECTED PsyQ semantics, re-verified
 in-browser), all export suites green, all player flows verified live in headless Chrome.
+
+### 2026-12-21 — STRESS TESTS + NICHE CASES + FINAL VERIFICATION
+
+Stress coverage (all PASS):
+- 40/40 songs × 6s byte-identical golden comparison (regenerated with CORRECTED constants)
+- 90/90 VABs through SF2 export (bit-exact decode + TinySoundFont playback)
+- 40/40 KDTs through MIDI export (4339 checks incl. per-song timing simulation)
+- FLAC: 491 checks incl. all golden WAVs decoded byte-identical by reference flac CLI
+- MP3: ffmpeg decode-verified at 5 bitrates × 3 sample rates
+- Full UI interaction pass in headless Chrome (zero page errors): load 3 pairs, play,
+  next/prev, pause/resume (engine re-sync + layer persistence verified), stop, Space
+  hotkey (incl. input-focus guard), channel slider live updates, authored-mode toggle,
+  ALL 5 export formats end-to-end, track removal, corrupt/garbage/missing-pair files.
+- VLM visual audits (before/after): piano roll confirmed rendering 60-110 note bars
+  with offs; CSS overflow/collision issues fixed (4x4 channel grid, adaptive labels).
+
+Niche cases verified:
+- "KDT " (0x50-header) variant: crafted from UFO.KDT, plays byte-identical to KDT1.
+- MIDI round-trip: exported .mid loads back through the driver's own SMF_MODE path
+  and plays (proves export validity + SMF path of the port).
+- Split .VH + .VB banks: concatenated and accepted.
+- Truncated/corrupt KDT with garbage events: plays without crashing (deterministic
+  bounds guards; C would read OOB).
+- 0-sample FLAC, 1-sample, odd lengths, mono/multichannel, non-44.1k rates.
+- In-browser PCM hash re-verified byte-identical vs corrected golden after ALL fixes.
+
+Site verification (clean browser state): landing → KDT card → player → back link →
+camtrack.html all resolve (200s, zero errors). All URLs relative (GitHub Pages
+subpath-safe: /tools/kdt-player/).
+
+### FINAL DELIVERABLE STATE
+- camtrack.html — moved from sh-clock/PoC (unmodified, 2.45 MB self-contained v13)
+- index.html — landing page
+- kdt-player/ — the new tool (see kdt-player/README.md)
+- .github/workflows/pages.yml — deploys on push to main once Pages is enabled
+- KNOWN BLOCKER (needs user action): GitHub Pages cannot be enabled via the provided
+  PAT (no pages/administration permission — tried API + configure-pages enablement +
+  GITHUB_TOKEN). One click needed: repo Settings → Pages → Source: GitHub Actions.
