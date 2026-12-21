@@ -618,6 +618,14 @@ export class SPU {
     return p;
   }
 
+  /** Streaming mode: return the samples rendered since the last take, clearing
+   * the buffer but keeping samples_emitted (used by the realtime player). */
+  takeOutput() {
+    const p = this.out ? this.out.subarray(0, this.out_len) : new Int16Array(0);
+    this.out = null; this.out_len = 0; this._out_cap = 0;
+    return p;
+  }
+
   // ---- register API ----
   writeVoiceReg(voice, regOfs, value) {
     const v = this.voices[voice];

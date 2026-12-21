@@ -41,6 +41,8 @@ export class HwEngine {
 
   /** Full game boot + BGM load, exactly as SD_Init/SD_InitStruct/Sd_KdtLoad do. */
   load(kdtBytes, vabBytes) {
+    this._kdtBytes = kdtBytes;
+    this._vabBytes = vabBytes;
     // --- SD_Init ---
     this.libsd.SdInit();
     this.libsd.SdSetTickMode(1);
@@ -140,6 +142,16 @@ export class HwEngine {
       if (!this.playing) break;
     }
     return this.spu.releaseOutput();
+  }
+
+  /** Create a fresh engine loaded with the same data (deterministic replay:
+   * used for pause/resume/seek — replaying from 0 is bit-identical). */
+  restart() {
+    const eng = new HwEngine();
+    eng.layerVolumes = this.layerVolumes ? Uint8Array.from(this.layerVolumes) : null;
+    eng.load(this._kdtBytes, this._vabBytes);
+    eng.play();
+    return eng;
   }
 
   /** Current sequencer tempo (for UI). */
