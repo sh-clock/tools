@@ -23,7 +23,7 @@ for f in B2.KDT B2.VAB C.KDT C.VAB T.KDT T.VAB; do
 done
 DEMO_LINK="$ROOT/upload-demo"
 ln -sfn "$UP" "$DEMO_LINK"
-trap 'rm -f "$DEMO_LINK"; kill $SRV 2>/dev/null; agent-browser close >/dev/null 2>&1' EXIT
+trap 'rm -f "$DEMO_LINK"; kill "${SRV:-}" 2>/dev/null; agent-browser close >/dev/null 2>&1' EXIT
 
 python3 -m http.server "$PORT" --directory "$ROOT" >/dev/null 2>&1 &
 SRV=$!
@@ -57,6 +57,7 @@ agent-browser find text "B2" click >/dev/null
 agent-browser find role button click --name "▶" >/dev/null
 sleep 2
 BEFORE=$(agent-browser eval "window.__state.engine.layerConfig.mask")
+[ "$BEFORE" = "127" ] || fail "precondition: B2 must start with all layers on (mask $BEFORE)"
 REF=$(agent-browser snapshot -i | grep 'Layer 2' | grep -o 'ref=e[0-9]*' | head -1 | sed 's/^ref=/@/')
 [ -n "$REF" ] || fail "Layer 2 checkbox not found"
 agent-browser uncheck "$REF" >/dev/null

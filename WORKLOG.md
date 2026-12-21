@@ -250,7 +250,7 @@ Fixes shipped this round (commit follows):
    unused-superset assert.
 4. modernSpessa Test 4: the velocity-warp "check" was a pure math identity (never touched
    the implementation) — rewritten to parse the actual exported SMFs and verify
-   v'=round(sqrt(127*v)) on EVERY real note (612 notes, B2 round-trip) + note/channel
+   v'=round(sqrt(127*v)) on EVERY real note (612 notes, C.KDT round-trip) + note/channel
    preservation.
 5. mp3Export: ffmpeg now REQUIRED (was a silent "SKIPPED" note — 48 checks could pass
    with only a sync-byte check). FLAC/tsf/ffmpeg policy now consistent: reference tools

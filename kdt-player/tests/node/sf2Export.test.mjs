@@ -22,7 +22,7 @@
 //      SF2-legal ranges and exactly match an independent reference computation.
 //      A subset is round-tripped through synthetic VABs and re-parsed from the
 //      exported SF2.
-//   4. Third-party player check: fluidsynth if available (noted when absent),
+//   4. Third-party player check: TinySoundFont (built by the C checker; the C compiler is REQUIRED),
 //      otherwise/also TinySoundFont (vendored, MIT): load every exported SF2,
 //      play one note per preset, verify a voice sounds.
 
