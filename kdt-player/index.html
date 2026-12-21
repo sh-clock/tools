@@ -17,7 +17,7 @@
   </div>
   <div class="mode">
     <button id="modeHw" class="active" title="Byte-identical PlayStation SPU emulation — verified sample-for-sample against the original game driver">Hardware</button>
-    <button id="modeModern" title="Modern WebAudio synthesis: same events, envelopes and mix, modern signal path">Modern</button>
+    <button id="modeModern" title="SpessaSynth SF2 synthesis — modern signal path, game-accurate sequencing, dynamics and mix">Modern</button>
     <div id="modeNote" class="modenote">byte-identical PS1 SPU emulation (verified vs the game driver)</div>
   </div>
 </header>
@@ -35,9 +35,9 @@
       <div id="playlist" class="playlist"><div class="empty">Drop .KDT + .VAB pairs here</div></div>
     </div>
     <div class="panel">
-      <div class="panel-title">MIDI channels <span class="hint">layer volumes — what the game fades in-game</span></div>
-      <div id="channels" class="channels"></div>
-      <label class="chk"><input type="checkbox" id="chkAuthored"> Authored mode (use only the KDT's own volume data; some intros will be silent — that is what the file contains)</label>
+      <div class="panel-title">BGM layers</div>
+      <div id="layerPanel" class="layers"><div class="empty">load a track to see its layer map</div></div>
+      <label class="chk"><input type="checkbox" id="chkAuthored"> Authored (raw) mode — use only the KDT's own volume data, no layer overrides (some songs start silent: that is exactly what the file contains)</label>
     </div>
   </section>
 
@@ -59,7 +59,7 @@
       <button id="btnNext" title="next (Shift+→)">⏭</button>
       <div class="poswrap"><div class="posbar-bg"><div id="posBar"></div></div><span id="timeNow">0:00</span></div>
       <label class="chk inline"><input type="checkbox" id="chkLoop" checked> loop list</label>
-      <label class="vol">🔊<input type="range" id="volMaster" min="0" max="100" value="90"></label>
+      <label class="vol">VOL<input type="range" id="volMaster" min="0" max="100" value="90"></label>
     </div>
   </section>
 
@@ -69,8 +69,8 @@
       <div class="expgrid">
         <label>Format
           <select id="expFormat">
-            <option value="wav">WAV (lossless, byte-identical render)</option>
-            <option value="flac">FLAC (lossless)</option>
+            <option value="wav">WAV — lossless</option>
+            <option value="flac">FLAC — lossless</option>
             <option value="mp3">MP3</option>
             <option value="mid">MIDI (.mid)</option>
             <option value="sf2">SoundFont (.sf2)</option>
@@ -89,9 +89,10 @@
         <button id="btnExport" class="primary">Export</button>
         <div id="exportStatus" class="expstatus">ready</div>
       </div>
-      <p class="expnote">WAV/FLAC/MP3 render through the hardware-accurate engine (44100 Hz stereo,
-      identical samples to what the PlayStation produced). MIDI exports the sequence with game
-      timing; SoundFont exports the VAB samples with SPU envelopes and loop points.</p>
+      <p class="expnote">WAV/FLAC/MP3 render through the currently selected engine at 44100 Hz stereo
+      (Hardware = sample-identical to the PlayStation; Modern = SpessaSynth SF2 synthesis).
+      MIDI exports the sequence with game timing (current layer state baked in);
+      SoundFont exports the VAB samples with SPU envelopes and loop points.</p>
     </div>
     <div class="panel">
       <div class="panel-title">About the accuracy</div>
@@ -102,9 +103,11 @@
       The sequencer runs on the original 577.87 Hz root-counter clock with the original integer
       math; output is verified <b>sample-for-sample identical</b> to the compiled game driver for
       the entire soundtrack. No game assets are included — bring your own extracted files.</p>
-      <p class="about">The channel sliders emulate the game's BGM layer engine: songs store their
-      channel volumes as zero and the game raises them depending on your location. Layer mode
-      (default) sets every channel to full so you hear everything the composer wrote.</p>
+      <p class="about">The layer panel reproduces the game's adaptive-music system: each song's
+      channels are grouped into layers (the map comes from the game code) and the game raises
+      or mutes whole layers depending on the scene's tension. Base-layer channels always play
+      at the volumes stored in the KDT. Default here: all layers on (the full arrangement —
+      a real in-game state at maximum tension).</p>
     </div>
   </section>
 </main>

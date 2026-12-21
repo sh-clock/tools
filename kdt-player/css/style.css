@@ -22,7 +22,6 @@ code{font-family:var(--mono);font-size:.92em;background:var(--panel2);padding:0 
   display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;
   padding:14px 22px;border-bottom:1px solid var(--line);
   background:linear-gradient(180deg, rgba(20,26,34,.9), rgba(20,26,34,.6));
-  position:sticky;top:0;z-index:10;backdrop-filter:blur(6px);
 }
 .brand{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
 .back{color:var(--fg-dim);text-decoration:none;font-size:18px;padding:2px 8px;border:1px solid var(--line);border-radius:6px}
@@ -72,15 +71,13 @@ h1 span{color:var(--acc)}
 .tdel{background:none;border:none;color:var(--fg-faint);cursor:pointer;font-size:12px;padding:2px 5px;border-radius:4px}
 .tdel:hover{color:var(--bad);background:rgba(216,106,106,.1)}
 
-.channels{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
-.chstrip{background:var(--bg2);border:1px solid var(--line);border-radius:7px;padding:5px 4px 6px;text-align:center;min-width:0;overflow:hidden}
-.chhead{display:flex;justify-content:space-between;align-items:center;padding:0 2px}
-.chnum{font:10px var(--mono);color:var(--fg-faint)}
-.chprog{font:10px var(--mono);color:var(--acc2)}
-.chvol{width:100%;height:14px;accent-color:var(--acc);cursor:pointer}
-.chbars{height:4px;background:var(--panel2);border-radius:2px;overflow:hidden;margin-top:2px}
-.chbar{height:0;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:height .1s}
-
+.layers{display:flex;flex-direction:column;gap:5px}
+.layerrow{display:grid;grid-template-columns:auto 1fr;grid-template-rows:auto auto;gap:2px 10px;background:var(--bg2);border:1px solid var(--line);border-radius:7px;padding:5px 8px;align-items:center}
+.layerrow.base{opacity:.9;border-style:dashed}
+.laychk{display:flex;gap:5px;align-items:center;font-weight:600;font-size:12px;cursor:pointer;grid-row:span 2}
+.laychk input{accent-color:var(--acc)}
+.laydesc{font-size:10px;color:var(--fg-dim);grid-column:2}
+.laych{font-size:11px;color:var(--fg2);font-family:ui-monospace,monospace;grid-column:2}
 .center{display:flex;flex-direction:column;gap:14px;min-width:0}
 .nowplaying{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px}
 #trackTitle{font-size:17px;font-weight:600}

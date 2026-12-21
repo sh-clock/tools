@@ -26,7 +26,7 @@ import { exportMidi } from '../../js/export/midiExport.js';
 // ---------------------------------------------------------------------------
 // environment
 // ---------------------------------------------------------------------------
-const SND_CANDIDATES = ['/home/z/work/PoC/input/SND'];
+const SND_CANDIDATES = [process.env.KDT_SND_DIR, '/home/z/work/PoC/input/SND', '/home/z/work/ref/PoC/input/SND'].filter(Boolean);
 const SND = SND_CANDIDATES.find(existsSync);
 if (!SND) { console.error('FATAL: KDT corpus not found'); process.exit(1); }
 const KDT_FILES = readdirSync(SND).filter((f) => f.endsWith('.KDT')).sort();

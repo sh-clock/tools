@@ -1,0 +1,187 @@
+// modernSpessa.js — "Modern" playback engine: SpessaSynth (Apache-2.0,
+// github.com/spessasus/spessasynth_lib + spessasynth_core) driven by the
+// KDT→MIDI and VAB→SF2 conversions of this repo.
+//
+// Accuracy contract (modern path, no PS1 SPU emulation):
+//  - Sequencing: the exported SMF (tempoMode 'game') reproduces the driver's
+//    exact event timing (tempo increment ↔ us/quarter mapping, tickdiv
+//    conversion, loop markers — SpessaSynth detects the "LoopStart"/"LoopEnd"
+//    markers and loops, matching the KDT loop CCs).
+//  - Instruments: VAB→SF2 (sample-exact ADPCM decode, empty-VAG aliasing,
+//    per-zone attenuation = tone×program×VAB mvol, ADSR envelopes, loops).
+//  - Dynamics: the PS1 driver scales note gain LINEARLY (vel/127); SF2
+//    players use a square law. Velocities are pre-warped (v' = √(127·v),
+//    measured against SpessaSynth: square law to <1%) so the modern path
+//    reproduces the game's linear dynamics.
+//  - Mix: the game's BGM layer model is baked into the MIDI (layer-0 channels
+//    keep authored CC7; layers 1..7 get their steady-state 127/0).
+//  - Loudness: the game plays BGM at sequence volume 39/127 (SdSeqSetVol(0,
+//    Q7_MULT(40,126), ...) after SdSeqPlay). The adapter applies 39/127 as a
+//    master gain so modern playback matches the game's level (the exported
+//    .sf2/.mid artifacts deliberately do NOT bake it).
+//
+// Realtime: AudioWorklet (vendor/spessasynth_processor.min.js — official
+// SpessaSynth build). Offline (export): SpessaSynthProcessor.process() in a
+// worker-free loop (Node tests) or OfflineAudioContext in the browser.
+
+import { WorkletSynthesizer, Sequencer, SoundBankLoader, SpessaSynthProcessor,
+         SpessaSynthSequencer, BasicMIDI } from '../vendor/spessasynth_lib.bundle.js';
+import { exportSf2 } from '../export/sf2Export.js';
+import { exportMidi } from '../export/midiExport.js';
+
+/** Sequence volume the game uses for BGM playback (see header). */
+export const GAME_SEQ_VOL = 39 / 127;
+
+const WORKLET_URL = new URL('../vendor/spessasynth_processor.min.js', import.meta.url);
+
+export class ModernSpessaPlayer {
+  /**
+   * @param {AudioContext} ctx shared app AudioContext
+   */
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.synth = null;
+    this.seq = null;
+    this.master = ctx.createGain();
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 2048;
+    this.analyser.smoothingTimeConstant = 0.75;
+    this.master.connect(this.analyser);
+    this.analyser.connect(ctx.destination);
+    this.master.gain.value = GAME_SEQ_VOL;
+    this.onNoteOn = null;   // (ch, midi, vel) => void  (visualization)
+    this.onNoteOff = null;  // (ch, midi) => void
+    this.onEnded = null;
+    this._workletReady = false;
+    this._name = '';
+    this._midiBytes = null;
+    this._sf2Bytes = null;
+  }
+
+  /**
+   * Prepare a song. Heavy conversions (SF2/MIDI) run synchronously here —
+   * call from a user gesture; the worklet module loads once per context.
+   * @param {Uint8Array} kdtBytes
+   * @param {Uint8Array} vabBytes
+   * @param {string} name track name (for MIDI metadata)
+   * @param {object} layerConfig js/core/layers.js LayerConfig
+   */
+  async load(kdtBytes, vabBytes, name, layerConfig) {
+    this._name = name || 'KDT';
+    this._sf2Bytes = exportSf2(vabBytes, { name: this._name });
+    this._midiBytes = exportMidi(kdtBytes, {
+      tempoMode: 'game',
+      layerConfig: layerConfig || null,
+      velocityWarp: 'linear',
+    });
+
+    if (!this._workletReady) {
+      await this.ctx.audioWorklet.addModule(WORKLET_URL);
+      this._workletReady = true;
+    }
+    if (this.synth) { try { this.synth.disconnect(); } catch (e) { /* noop */ } this.synth = null; }
+    this.synth = new WorkletSynthesizer(this.ctx, { eventsEnabled: true });
+    this.synth.connect(this.master);
+    await this.synth.soundBankManager.addSoundBank(this._sf2Bytes.buffer, 'main');
+
+    // note events for the visualizer (channel here is the synth channel = MIDI ch)
+    this.synth.eventHandler.addEvent('noteOn', 'kdtPlayer', (e) => {
+      if (this.onNoteOn) this.onNoteOn(e.channel, e.midiNote, e.velocity);
+    });
+    this.synth.eventHandler.addEvent('noteOff', 'kdtPlayer', (e) => {
+      if (this.onNoteOff) this.onNoteOff(e.channel, e.midiNote);
+    });
+
+    this.seq = new Sequencer(this.synth);
+    this.seq.loopCount = Infinity; // KDT songs loop (LoopStart/LoopEnd markers)
+    this.seq.eventHandler.addEvent('songEnded', 'kdtPlayer', () => {
+      if (this.onEnded) this.onEnded();
+    });
+    this.seq.loadNewSongList([{ binary: this._midiBytes.buffer.slice() }]);
+  }
+
+  play() {
+    if (!this.seq) return;
+    this.ctx.resume();
+    this.seq.play();
+  }
+
+  pause() {
+    if (!this.seq) return;
+    this.seq.pause();
+  }
+
+  get playing() { return !!this.seq && !this.seq.paused && !this.seq.isFinished; }
+  get positionSeconds() { return this.seq ? Math.max(0, this.seq.currentTime) : 0; }
+  get duration() { return this.seq && this.seq.midiData ? this.seq.midiData.duration : 0; }
+
+  stop() {
+    if (this.seq) { try { this.seq.stop(); } catch (e) { /* sequencer may refuse with no song */ } }
+    if (this.synth) { try { this.synth.stopAll(true); } catch (e) { /* noop */ } }
+  }
+
+  /** User volume 0..1 (multiplied with the game seq-vol gain). */
+  setVolume(v) {
+    this.master.gain.value = Math.max(0, Math.min(1, v)) * GAME_SEQ_VOL;
+  }
+
+  destroy() {
+    this.stop();
+    if (this.synth) { try { this.synth.disconnect(); } catch (e) { /* noop */ } }
+    this.synth = null;
+    this.seq = null;
+  }
+}
+
+/**
+ * Offline render through the SpessaSynth processor (Node-safe; no AudioWorklet
+ * needed). Returns { pcm: Int16Array interleaved stereo, sampleRate }.
+ * @param {Uint8Array} kdtBytes
+ * @param {Uint8Array} vabBytes
+ * @param {object} layerConfig
+ * @param {number} seconds
+ * @param {(progress: number) => void} [onProgress]
+ */
+export async function renderModernOffline(kdtBytes, vabBytes, layerConfig, seconds, onProgress, name = 'KDT') {
+  const sf2 = exportSf2(vabBytes, { name });
+  const midi = exportMidi(kdtBytes, {
+    tempoMode: 'game',
+    layerConfig: layerConfig || null,
+    velocityWarp: 'linear',
+  });
+
+  const sampleRate = 44100;
+  const synth = new SpessaSynthProcessor(sampleRate, { eventsEnabled: false });
+  synth.soundBankManager.addSoundBank(SoundBankLoader.fromArrayBuffer(sf2.buffer), 'main');
+  await synth.ready;
+
+  const parsed = BasicMIDI.fromArrayBuffer(midi.buffer.slice(), name);
+  // Sequencer loop: KDT songs loop; render up to `seconds` wall time.
+  const seq = new SpessaSynthSequencer(synth);
+  seq.loadNewSongList([parsed]);
+  seq.play();
+  seq.loopCount = Infinity;
+
+  const n = Math.ceil(sampleRate * seconds);
+  const L = new Float32Array(n), R = new Float32Array(n);
+  const seqVolGain = GAME_SEQ_VOL; // game loudness (see header)
+  let filled = 0;
+  while (filled < n) {
+    seq.processTick();
+    const sz = Math.min(128, n - filled);
+    synth.process(L, R, filled, sz);
+    filled += sz;
+    if (onProgress && (filled & 0x3FFF) === 0) onProgress(filled / n);
+  }
+  synth.stopAll(true);
+
+  const pcm = new Int16Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    let l = L[i] * seqVolGain, r = R[i] * seqVolGain;
+    l = l < -1 ? -1 : (l > 1 ? 1 : l);
+    r = r < -1 ? -1 : (r > 1 ? 1 : r);
+    pcm[i * 2] = Math.round(l * 32767);
+    pcm[i * 2 + 1] = Math.round(r * 32767);
+  }
+  return { pcm, sampleRate };
+}

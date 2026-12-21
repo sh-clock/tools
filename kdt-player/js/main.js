@@ -2,7 +2,8 @@
 
 import { HwEngine } from './core/engine.js';
 import { RealtimeHwPlayer } from './audio/realtimeHw.js';
-import { ModernEngine } from './audio/modernEngine.js';
+import { ModernSpessaPlayer, renderModernOffline } from './audio/modernSpessa.js';
+import { LayerConfig, detectSongSet, SONG_LAYER_CHANNELS } from './core/layers.js';
 import { Visualizer } from './viz/visualizer.js';
 import { exportMidi } from './export/midiExport.js';
 import { exportSf2 } from './export/sf2Export.js';
@@ -20,15 +21,22 @@ const state = {
   mode: 'hw',         // 'hw' | 'modern'
   volume: 0.9,
   loop: true,
-  layerVolumes: new Uint8Array(16).fill(127),
-  authoredMode: false,
+  layerMask: 0x7F,    // layers 1..7 enabled (game max-tension state)
+  authored: false,    // raw authored playback (no layer overrides)
+  currentSet: 0,      // channel-set row of the current song (0 = none/unknown)
   player: null,       // RealtimeHwPlayer
-  modern: null,       // ModernEngine
+  modern: null,       // ModernSpessaPlayer
   engine: null,       // HwEngine (current)
   audioCtx: null,
   raf: 0,
-  noteOffHookInstalled: false,
+  playing: false,
+  _modernNotes: [],   // synthetic voice state for the modern mode viz
 };
+
+/** LayerConfig for the current song + UI state. */
+function currentLayerConfig() {
+  return new LayerConfig(state.currentSet, state.layerMask, state.authored);
+}
 
 let viz;
 let nextId = 1;
@@ -225,20 +233,19 @@ function select(i) {
   state.current = i;
   renderPlaylist();
   const t = state.playlist[i];
+  state.currentSet = detectSongSet(t.name);
   $('#trackTitle').textContent = t.name;
   $('#trackMeta').textContent = `${t.info.magic} · ${t.info.tracks} tracks · tickdiv ${t.info.tickdiv} · ${(t.vab.length / 1024).toFixed(0)} KB VAB`;
-  buildChannelStrip();
+  buildLayerPanel();
   updateTransport();
 }
 
 function buildEngine() {
   const t = state.playlist[state.current];
   const eng = new HwEngine();
-  eng.layerVolumes = state.authoredMode ? null : Uint8Array.from(state.layerVolumes);
+  eng.layerConfig = currentLayerConfig();
   eng.load(t.kdt, t.vab);
   eng.play();
-  // hook note-offs for the piano roll (key_off has no nullsub hook; observe via
-  // the port stat transitions polled in the render loop instead)
   return eng;
 }
 
@@ -255,22 +262,36 @@ function play() {
     state.player.setVolume(state.volume);
     state.player.start(state.engine, 0);
     viz.attachAnalyser(state.player.analyser);
+    state.playing = true;
+    updateTransport();
+    startRaf();
   } else {
-    const mod = new ModernEngine(ctx);
-    mod.layerVolumes = state.authoredMode ? null : Uint8Array.from(state.layerVolumes);
-    mod.load(t.kdt, t.vab);
-    mod.play();
+    setStatus('loading modern engine…');
+    const mod = new ModernSpessaPlayer(ctx);
+    mod.onNoteOn = (ch, note, vel) => {
+      viz.pushEvents([{ t: 'on', vo: -1, note, chan: ch & 0xF, vel }], mod.positionSeconds);
+      state._modernNotes.push({ chan: ch & 0xF, note, at: performance.now() });
+    };
+    mod.onNoteOff = (ch, note) => {
+      viz.pushEvents([{ t: 'off', chan: ch & 0xF, note }], mod.positionSeconds);
+    };
+    mod.onEnded = () => { if (state.loop) next(); else updateTransport(); };
+    mod.load(t.kdt, t.vab, t.name, currentLayerConfig()).then(() => {
+      if (state.modern !== mod) return; // superseded while loading
+      mod.setVolume(state.volume);
+      mod.play();
+      state.playing = true;
+      updateTransport();
+      startRaf();
+      setStatus('ready');
+    }).catch(e => {
+      console.error(e);
+      toast('Modern engine failed: ' + (e && e.message ? e.message : e), 'bad');
+      stopPlayback();
+    });
     state.modern = mod;
     viz.attachAnalyser(mod.analyser);
-    state._modAdvance = setInterval(() => {
-      if (!mod.playing) return;
-      mod.advanceToCtx(ctx.currentTime + 0.25);
-      if (mod.status === 3) { clearInterval(state._modAdvance); state._modAdvance = null; }
-    }, 80);
   }
-  state.playing = true;
-  updateTransport();
-  startRaf();
   } catch (e) {
     console.error(e);
     toast('Playback failed: ' + (e && e.message ? e.message : e), 'bad');
@@ -287,14 +308,14 @@ function pause() {
 
 function resume() {
   if (state.mode === 'hw' && state.player && state.player.engine && state.player._pausePos) {
-    const eng = state.player.resume(state.authoredMode ? null : Uint8Array.from(state.layerVolumes));
+    const eng = state.player.resume(currentLayerConfig());
     if (eng) {
       eng.onEvents = (evs) => viz.pushEvents(evs, state.player.positionSeconds);
       state.engine = eng; // re-sync: resume created a fresh engine
     }
     state.playing = true;
-  } else if (state.mode === 'modern' && state.modern && state.modern.playing) {
-    state.modern.unpause();
+  } else if (state.mode === 'modern' && state.modern) {
+    state.modern.play();
     state.playing = true;
   } else play();
   updateTransport();
@@ -303,10 +324,10 @@ function resume() {
 
 function stopPlayback() {
   if (state.player) state.player.stop();
-  if (state.modern) { state.modern.stop(); state.modern.pause(); state.modern = null; }
-  if (state._modAdvance) { clearInterval(state._modAdvance); state._modAdvance = null; }
+  if (state.modern) { state.modern.destroy(); state.modern = null; }
   state.playing = false;
   state.engine = null;
+  state._modernNotes.length = 0;
   cancelAnimationFrame(state.raf);
   updateTransport();
 }
@@ -323,9 +344,11 @@ function prev() {
 }
 
 function updateTransport() {
+  // single visible action button: Play when idle, Pause when playing
+  $('#btnPlay').style.display = state.playing ? 'none' : '';
+  $('#btnPause').style.display = state.playing ? '' : 'none';
   $('#btnPlay').disabled = state.current < 0;
   $('#btnPause').textContent = '❚❚';
-  $('#btnPause').classList.toggle('active', !!state.playing);
   if (!state.playing) $('#posBar').style.width = '0%';
 }
 
@@ -345,10 +368,21 @@ function startRaf() {
       }
     } else if (state.mode === 'modern' && state.modern) {
       nowSec = state.modern.positionSeconds;
-      viz.voiceState = state.modern.voiceState();
-      viz.channelState = state.modern.channelState();
+      // synthetic voice state from the note-on hooks (visual approximation:
+      // each active note counts as one voice with a decaying meter)
+      const now = performance.now();
+      while (state._modernNotes.length && now - state._modernNotes[0].at > 900)
+        state._modernNotes.shift();
+      const vs = [];
+      for (let i = 0; i < 24; i++) vs.push({ on: false, env: 0 });
+      for (let i = 0; i < state._modernNotes.length && i < 24; i++) {
+        const n = state._modernNotes[i];
+        const age = (now - n.at) / 900;
+        vs[i] = { on: true, env: Math.round(32767 * (1 - age)), note: n.note, chan: n.chan, lvol: 16000, rvol: 16000, prog: 0 };
+      }
+      viz.voiceState = vs;
+      viz.channelState = [];
     }
-    // note-off detection for piano roll: watch voice drops
     updateChannelsUI();
     $('#timeNow').textContent = fmtTime(nowSec);
     $('#posBar').style.width = ((nowSec % 30) / 30 * 100).toFixed(1) + '%';
@@ -358,41 +392,72 @@ function startRaf() {
   state.raf = requestAnimationFrame(tick);
 }
 
-// ---------------------------------------------------------------- channel strip
-function buildChannelStrip() {
-  const el = $('#channels');
+// ---------------------------------------------------------------- layer panel
+function buildLayerPanel() {
+  const el = $('#layerPanel');
   el.innerHTML = '';
+  const set = state.currentSet;
+  if (!set || !state.playlist[state.current]) {
+    el.innerHTML = '<div class="empty">no layer map (unknown song) — channels play as authored</div>';
+    return;
+  }
+  const row = SONG_LAYER_CHANNELS[set];
+  // group channels per layer value
+  const byLayer = new Map();
   for (let ch = 0; ch < 16; ch++) {
+    const v = row[ch];
+    if (!byLayer.has(v)) byLayer.set(v, []);
+    byLayer.get(v).push(ch);
+  }
+  const hasLayers = [...byLayer.keys()].some(v => v !== 0);
+  // base row: always-on channels (authored volumes, never overridden)
+  const base = byLayer.get(0) || [];
+  const bdiv = document.createElement('div');
+  bdiv.className = 'layerrow base';
+  if (hasLayers) {
+    bdiv.innerHTML = `<span class="laychk">Base</span>
+      <span class="laydesc">always on · authored volumes</span>
+      <span class="laych">${base.map(c => 'ch' + c).join(' ')}</span>`;
+  } else {
+    bdiv.innerHTML = `<span class="laychk">No layers</span>
+      <span class="laydesc">this song plays every channel at its authored volume, exactly as the game does</span>`;
+  }
+  el.appendChild(bdiv);
+  for (let v = 1; v <= 7; v++) {
+    const chs = byLayer.get(v);
+    if (!chs) continue;
     const div = document.createElement('div');
-    div.className = 'chstrip';
-    div.dataset.ch = ch;
+    div.className = 'layerrow';
     div.innerHTML = `
-      <div class="chhead"><span class="chnum">${ch}</span><span class="chprog" id="chprog-${ch}">—</span></div>
-      <input type="range" min="0" max="127" value="${state.layerVolumes[ch]}" class="chvol" data-ch="${ch}"
-        title="Layer volume — what the game's layer engine sets via CC7">
-      <div class="chbars"><div class="chbar" id="chbar-${ch}"></div></div>`;
+      <label class="laychk"><input type="checkbox" data-layer="${v}"> Layer ${v}</label>
+      <span class="laych">${chs.map(c => 'ch' + c).join(' ')}</span>`;
     el.appendChild(div);
   }
-  el.querySelectorAll('.chvol').forEach(inp => {
-    inp.addEventListener('input', () => {
-      const ch = parseInt(inp.dataset.ch);
-      state.layerVolumes[ch] = parseInt(inp.value);
-      if (state.mode === 'hw' && state.engine && state.engine.playing) {
-        state.engine.libsd.SdSetMidiVol(0, ch, state.layerVolumes[ch]);
-      }
-      if (state.mode === 'modern' && state.modern) {
-        state.modern.libsd.SdSetMidiVol(0, ch, state.layerVolumes[ch]);
-      }
+  el.querySelectorAll('input[data-layer]').forEach(inp => {
+    const v = parseInt(inp.dataset.layer);
+    inp.checked = ((state.layerMask >> (v - 1)) & 1) === 1;
+    inp.disabled = state.authored;
+    inp.addEventListener('change', () => {
+      if (inp.checked) state.layerMask |= (1 << (v - 1));
+      else state.layerMask &= ~(1 << (v - 1));
+      applyLayersLive();
     });
   });
 }
 
+/** Layer toggles mid-playback: HW engine re-asserts next tick; modern engine
+ *  would need a rebuild (baked into the MIDI) — restart if playing. */
+function applyLayersLive() {
+  if (state.authored) return;
+  if (state.mode === 'hw' && state.engine && state.engine.playing) return; // auto (per-tick assert)
+  if (state.mode === 'modern' && state.modern) play(); // rebuild MIDI with new mask
+}
+
 function updateChannelsUI() {
+  // channel meters only exist in HW mode (modern mode has no per-channel driver state)
   const cs = viz.channelState;
   if (!cs.length) return;
   for (let ch = 0; ch < 16; ch++) {
-    const p = $('#chprog-' + ch);
-    if (p) p.textContent = cs[ch].prog ? ('P' + cs[ch].prog) : '—';
     const bar = $('#chbar-' + ch);
     if (bar) {
       const v = (cs[ch].vol / 127) * (cs[ch].express / 127);
@@ -408,11 +473,12 @@ async function doExport() {
   const fmt = $('#expFormat').value;
   const dur = Math.max(1, Math.min(600, parseFloat($('#expDur').value) || 30));
   const quality = $('#expQuality').value;
+  const lc = currentLayerConfig();
   try {
     setStatus('exporting…');
     await new Promise(r => setTimeout(r, 30)); // let the UI paint
     if (fmt === 'mid') {
-      const bytes = exportMidi(t.kdt, { tempoMode: $('#expTempoMode').value });
+      const bytes = exportMidi(t.kdt, { tempoMode: $('#expTempoMode').value, layerConfig: lc });
       download(bytes, `${t.name}.mid`, 'audio/midi');
       setStatus(`exported ${t.name}.mid (${(bytes.length / 1024).toFixed(1)} KB)`);
     } else if (fmt === 'sf2') {
@@ -420,28 +486,36 @@ async function doExport() {
       download(bytes, `${t.name}.sf2`, 'audio/soundfont');
       setStatus(`exported ${t.name}.sf2 (${(bytes.length / 1024).toFixed(0)} KB)`);
     } else {
-      // render through the HW engine (byte-identical), then encode.
-      // Chunked + awaited so the UI stays responsive and progress paints.
-      const eng = new HwEngine();
-      eng.layerVolumes = state.authoredMode ? null : Uint8Array.from(state.layerVolumes);
-      eng.load(t.kdt, t.vab);
-      eng.play();
-      const endClock = Math.floor(dur * 33868800);
-      let clock = 0;
-      const chunks = [];
-      const CHUNK = Math.floor(33868800 / 2); // 0.5 s of audio per await
-      while (clock < endClock && eng.playing) {
-        clock = Math.min(clock + CHUNK, endClock);
-        eng.advanceTo(clock);
-        chunks.push(eng.spu.takeOutput());
-        setStatus(`rendering… ${((clock / endClock) * 100).toFixed(0)}%`);
-        await new Promise(r => setTimeout(r, 0));
+      // render through the CURRENT engine, chunked + awaited so the UI stays
+      // responsive and progress paints.
+      let pcm;
+      if (state.mode === 'modern') {
+        const r = await renderModernOffline(t.kdt, t.vab, lc, dur, (p) => {
+          setStatus(`rendering (modern)… ${(p * 100).toFixed(0)}%`);
+        }, t.name);
+        pcm = r.pcm;
+      } else {
+        const eng = new HwEngine();
+        eng.layerConfig = lc;
+        eng.load(t.kdt, t.vab);
+        eng.play();
+        const endClock = Math.floor(dur * 33868800);
+        let clock = 0;
+        const chunks = [];
+        const CHUNK = Math.floor(33868800 / 2); // 0.5 s of audio per await
+        while (clock < endClock && eng.playing) {
+          clock = Math.min(clock + CHUNK, endClock);
+          eng.advanceTo(clock);
+          chunks.push(eng.spu.takeOutput());
+          setStatus(`rendering… ${((clock / endClock) * 100).toFixed(0)}%`);
+          await new Promise(r => setTimeout(r, 0));
+        }
+        let total = 0;
+        for (const c of chunks) total += c.length;
+        pcm = new Int16Array(total);
+        let off = 0;
+        for (const c of chunks) { pcm.set(c, off); off += c.length; }
       }
-      let total = 0;
-      for (const c of chunks) total += c.length;
-      const pcm = new Int16Array(total);
-      let off = 0;
-      for (const c of chunks) { pcm.set(c, off); off += c.length; }
       let bytes, ext, mime;
       if (fmt === 'wav') {
         bytes = encodeWav(pcm, 44100, 2, parseInt(quality)); ext = 'wav'; mime = 'audio/wav';
@@ -451,7 +525,7 @@ async function doExport() {
         bytes = encodeMp3(pcm, 44100, 2, { bitrate: parseInt(quality) }); ext = 'mp3'; mime = 'audio/mpeg';
       }
       download(bytes, `${t.name}.${ext}`, mime);
-      setStatus(`exported ${t.name}.${ext} (${(bytes.length / 1024).toFixed(0)} KB, ${fmtTime(dur)})`);
+      setStatus(`exported ${t.name}.${ext} (${(bytes.length / 1024).toFixed(0)} KB, ${fmtTime(dur)}, ${state.mode} engine)`);
     }
   } catch (e) {
     console.error(e);
@@ -508,7 +582,14 @@ window.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('dragover', e => e.preventDefault());
   window.addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
 
-  $('#btnPlay').addEventListener('click', () => state.playing ? null : (state.player && state.player._pausePos ? resume() : play()));
+  $('#btnPlay').addEventListener('click', () => {
+    if (state.playing) return;
+    // resume if a session is paused (HW: pause position set; modern: player exists)
+    const hwPaused = state.player && state.player._pausePos > 0;
+    const modernPaused = state.mode === 'modern' && state.modern;
+    if (hwPaused || modernPaused) resume();
+    else play();
+  });
   $('#btnPause').addEventListener('click', () => state.playing ? pause() : resume());
   $('#btnStop').addEventListener('click', stopPlayback);
   $('#btnPrev').addEventListener('click', prev);
@@ -520,22 +601,24 @@ window.addEventListener('DOMContentLoaded', () => {
     state.mode = b.id === 'modeHw' ? 'hw' : 'modern';
     $('#modeNote').textContent = state.mode === 'hw'
       ? 'byte-identical PS1 SPU emulation (verified vs the game driver)'
-      : 'modern WebAudio synthesis — same events, envelopes & mix, modern signal path';
+      : 'SpessaSynth SF2 synthesis — modern signal path, game timing, dynamics & layer mix';
     if (state.playing) play(); // restart in the new mode
   }));
 
   $('#volMaster').addEventListener('input', e => {
     state.volume = parseInt(e.target.value) / 100;
     if (state.player) state.player.setVolume(state.volume);
-    if (state.modern) state.modern.master.gain.value = state.volume;
+    if (state.modern) state.modern.setVolume(state.volume);
   });
 
   $('#chkLoop').addEventListener('change', e => state.loop = e.target.checked);
   $('#chkAuthored').addEventListener('change', e => {
-    state.authoredMode = e.target.checked;
-    toast(state.authoredMode
-      ? 'Authored mode: using only the volume levels stored in the KDT (some songs start silent — that is exactly what the file says)'
-      : 'Layer mode: channel volumes set to full, like the game\'s layer engine', 'ok');
+    state.authored = e.target.checked;
+    buildLayerPanel();
+    toast(state.authored
+      ? 'Authored (raw) mode: only the KDT\'s own volume data — some songs start silent, exactly as authored'
+      : 'Game layer mode: per-song layer map at game steady state (all layers on)', 'ok');
+    if (state.playing) play(); // restart with the new mode
   });
 
   $('#expFormat').addEventListener('change', updateQualityOptions);

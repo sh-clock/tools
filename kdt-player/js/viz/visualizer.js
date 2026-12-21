@@ -151,15 +151,17 @@ export class Visualizer {
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = '#0d1117';
     ctx.fillRect(0, 0, W, H);
+    const TOP = 20;            // reserved: label row (never overlapped by bars)
+    const BOTTOM = 26;         // reserved: note/channel captions
     const n = this.voiceState.length || 24;
     const colW = W / n;
     for (let i = 0; i < n; i++) {
       const v = this.voiceState[i] || { on: false, env: 0 };
       const x = i * colW;
       const h = Math.min(1, (v.env || 0) / 32767);
-      const bh = (H - 30) * h;
+      const bh = (H - TOP - BOTTOM) * h;
       ctx.fillStyle = v.on ? this._palette[(v.chan || 0) % 16] : '#232b36';
-      ctx.fillRect(x + 2, H - 24 - bh, colW - 4, Math.max(v.on ? 2 : 0, bh));
+      ctx.fillRect(x + 2, H - BOTTOM - bh, colW - 4, Math.max(v.on ? 2 : 0, bh));
       // note label (adaptive: note name always, channel only when columns are wide)
       if (v.on && v.note) {
         ctx.fillStyle = '#aeb9c6';
@@ -175,9 +177,10 @@ export class Visualizer {
         ctx.textAlign = 'left';
       }
     }
-    ctx.fillStyle = '#556070';
+    // corner label (reserved top row — no scrim needed)
     ctx.font = '10px monospace';
-    ctx.fillText('SPU voices', 6, 12);
+    ctx.fillStyle = '#556070';
+    ctx.fillText('SPU voices', 6, 13);
   }
 
   _drawSpectrum() {

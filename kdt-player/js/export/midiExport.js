@@ -329,6 +329,46 @@ export function exportMidi(kdtBytes, options = {}) {
     tracks[i] = walkTrack(u8, hdr.offsets[i], hdr.sizes[i], i, includeLoopMarkers);
   }
 
+  // ---- layerConfig baking (game BGM layer model, sd_call.c semantics) ----
+  // For channels mapped to layers 1..7: drop the song's authored CC7 writes
+  // (the in-game layer engine overrides them every frame) and emit the layer's
+  // steady-state volume (127 enabled / 0 disabled) once at t=0. Layer-0
+  // channels keep their authored CC7 (never overridden in-game).
+  // Row semantics identical to js/core/layers.js (VERBATIM g_Sd_SongLayerChannels).
+  const layerConfig = options.layerConfig ?? null;
+  if (layerConfig) {
+    const row = layerConfig.row || null;
+    const mask = layerConfig.mask ?? 0x7F;
+    if (row && !layerConfig.authored) {
+      for (let i = 0; i < tracks.length; i++) {
+        tracks[i].events = tracks[i].events.filter(
+          (e) => !(e.type === 'cc' && e.ctrl === 7 && row[e.ch] !== 0));
+      }
+      const inject = [];
+      for (let ch = 0; ch < 16; ch++) {
+        const v = row[ch];
+        if (v === 0) continue;
+        inject.push({ t: 0, type: 'cc', ch, ctrl: 7, val: (mask >> (v - 1)) & 1 ? 127 : 0 });
+      }
+      if (inject.length) tracks[0].events.unshift(...inject);
+    }
+  }
+
+  // ---- velocity warp: SpessaSynth (SF2 standard) scales note gain as
+  // (vel/127)^2 while the PS1 driver scales LINEARLY (vel/127,
+  // smf_io.c l_vol_C = l_vol * velo >> 7). Pre-warp v' = round(sqrt(127*v))
+  // so a square-law player reproduces the game's linear dynamics.
+  // (Measured empirically on our SF2s: SpessaSynth is square-law to <1%.)
+  if (options.velocityWarp === 'linear') {
+    for (let i = 0; i < tracks.length; i++) {
+      for (const e of tracks[i].events) {
+        if (e.type === 'on' && e.vel > 0) {
+          e.vel = Math.max(1, Math.min(127, Math.round(Math.sqrt(127 * e.vel))));
+        }
+      }
+    }
+  }
+
   // first 0x47 across all tracks, ordered by (tick, track index) — its tempo
   // goes into the tempo-map track at tick 0. Driver default when absent: 104.
   let T0 = DEFAULT_TEMPO_INC;

@@ -129,10 +129,14 @@
 //  - holdVolEnv is never emitted: the SF2 default (-12000 = zero hold) already means
 //    "no hold", matching the SPU which has no hold phase. (Writing the literal
 //    value 0 would mean a 1-second hold.)
-//  - initialAttenuation from VagAtr.vol (0..127): vol = 0 -> 1440 cB (silence),
-//    else round(200 * log10(127 / vol)) cB, clamped to <= 1440. Program volume
-//    (ProgAtr.mvol) and the game's velocity curve are not modeled; the SF2 player's
-//    defaults apply.
+//  - initialAttenuation from VagAtr.vol × ProgAtr.mvol × VabHdr.mvol (the driver
+//    multiplies all three into every note's volume: smf_io.c volume_calc/key_on
+//    l_vol = (vab mvol × seq vol × express × CC7) >> 14 × prog mvol × tone vol >> 14).
+//    vol = 0 -> 1440 cB (silence); each factor contributes round(200*log10(127/v)).
+//    mvol > 127 (e.g. 143, some programs) would need negative attenuation, which
+//    SF2 players clamp to 0 — clamped (documented ~1 dB loss). The sequence
+//    volume (SdSeqSetVol 39/127 steady state) is NOT baked: it belongs to the
+//    player/adapter, not the bank.
 //  - pan from VagAtr.pan (0..127, 64 = center): round((pan - 64) * 500 / 63),
 //    clamped to [-500, 500]. Program pan (ProgAtr.mpan) is not modeled.
 //  - VagAtr.mode bit 2 (per-voice SPU reverb send) is not mapped; SF2
@@ -217,6 +221,7 @@ function parseVab(bytes) {
     throw new Error(`exportSf2: bad VAB form magic 0x${form.toString(16)}`);
   const ps = dv.getUint16(18, true);   // programs
   const vs = dv.getUint16(22, true);   // VAGs
+  const mvol = dv.getUint8(0x18);      // VAB master volume (offset named mvol_18 in libsd)
   if (ps > 128) throw new Error(`exportSf2: ps=${ps} out of range`);
   if (vs > 256) throw new Error(`exportSf2: vs=${vs} out of range`);
 
@@ -263,7 +268,7 @@ function parseVab(bytes) {
     vagOffsets[i + 1] = vagOffsets[i] + sizes[i] * 8;
   }
 
-  return { ps, vs, progAtr, vagAtr, sizes, vagOffsets, vbOff, bytes };
+  return { ps, vs, mvol, progAtr, vagAtr, sizes, vagOffsets, vbOff, bytes };
 }
 
 // =====================================================================
@@ -395,6 +400,22 @@ function volToAttenuation(vol) {
   if (vol >= 127) return 0;
   const cb = Math.round(200 * Math.log10(127 / vol));
   return cb > ATTEN_MAX ? ATTEN_MAX : cb;
+}
+
+// Per-zone attenuation = tone volume × program volume × VAB master volume
+// (the driver multiplies all three: l_vol = mvol_18 × master_538 × express ×
+// mvol_3) × pvol_10; then × tvol_11 >> 14 — smf_io.c volume_calc/key_on).
+// mvol > 127 (e.g. 143 on some T.VAB programs) would need NEGATIVE attenuation,
+// which SF2 players clamp to 0 — clamped here too (documented ~1 dB loss).
+function zoneAttenuation(vabMvol, progMvol, toneVol) {
+  const a = volToAttenuation(toneVol)
+    + progAtten(progMvol)
+    + progAtten(vabMvol);
+  return Math.max(0, Math.min(ATTEN_MAX, a));
+}
+function progAtten(mvol) {
+  if (mvol <= 0 || mvol >= 127) return 0;
+  return Math.round(200 * Math.log10(127 / mvol));
 }
 
 function panToSf2(pan) {
@@ -645,7 +666,8 @@ export function exportSf2(vabBytes, options = {}) {
         igen.u16(GEN.OVERRIDING_ROOT_KEY); igen.i16(center); igenCount++;
       }
       igen.u16(GEN.PAN); igen.i16(panToSf2(attr.pan)); igenCount++;
-      igen.u16(GEN.INITIAL_ATTENUATION); igen.i16(volToAttenuation(attr.vol)); igenCount++;
+      igen.u16(GEN.INITIAL_ATTENUATION);
+      igen.i16(zoneAttenuation(vab.mvol, vab.progAtr[p].mvol, attr.vol)); igenCount++;
       igen.u16(GEN.ATTACK_VOLENV); igen.i16(env.attack); igenCount++;
       igen.u16(GEN.DECAY_VOLENV); igen.i16(env.decay); igenCount++;
       igen.u16(GEN.SUSTAIN_VOLENV); igen.i16(env.sustain); igenCount++;
