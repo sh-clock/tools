@@ -263,3 +263,20 @@ Golden set + C harness live in /home/z/work/ref (sandbox); goldens are reproduci
   clamped ±99; keyRange=min..max; loop from loop_start block to loop_end block (sample
   offsets in decoded samples); initialAttenuation from vol/pan per SF2 spec; ADSR →
   timecents (see agent task); instrument per program, 16 zones max.
+
+### 2026-12-21 (agents 2-a..2-d + main) — EXPORT MODULES COMPLETE
+All four export modules implemented and fully tested:
+- js/export/midiExport.js — KDT→SMF (4339 checks incl. per-song timing simulation vs driver
+  semantics; loop markers; game/intended tempo modes). 40/40 KDTs.
+- js/export/sf2Export.js — VAB→SF2 (90 VABs, 1048 samples bit-exact vs independent reference
+  decoder, ADSR→timecents cross-checked, validated by TinySoundFont C lib: 299 notes played).
+  NOTE: agent corrected generator numbers from task prompt (correct: sampleID=53, keyRange=43,
+  velRange=44, initialAttenuation=48, fineTune=52, sampleModes=54, overridingRootKey=58,
+  pan=17, attackVolEnv=34, decayVolEnv=36, sustainVolEnv=37, releaseVolEnv=38).
+- js/export/flacEncoder.js — pure-JS FLAC subset encoder (489 checks vs real flac 1.5.0 CLI:
+  decode byte-identical, MD5 verified, levels 0-8, mono/stereo/multichannel; level 5 within
+  0.3% of reference size on C.wav; ~66-90ms per 10s stereo).
+- js/export/mp3Export.js + js/vendor/lame.min.js — lamejs 1.2.1 vendored (sha256
+  15d285e2587b3bdbfd18a68de6ce07cc074f7480a82c3815da2dc1c348ec6df4), ffmpeg decode verified.
+Main fixed after agent timeout: SF2 test path + 3 test expectation bugs (absolute vs relative
+shdr ends; overridingRootKey donation rule; tsf API compat).
