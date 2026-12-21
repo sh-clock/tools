@@ -1485,3 +1485,80 @@ above (N1 = agent H #6, N2/N3 new). State: PASS with follow-ups.
 - FINAL STATE after round 3: modernEngine ALL PASS (1-9 incl. 8a/8b/8c),
   goldens 40/40, corpus 40/40, all exporter suites, Playwright E2E 23/23
   PASS (A,B1-B7,C1-C3,D,E1-E3,F), visual_audit 18/18 pixel checks.
+
+### AUDIT AGENT I (round 4 verification) — 2026-12-21
+FINAL verification of the round-3 fixes (HEAD c036ad9), live probes from scratch
+files OUTSIDE the repo (/home/z/audit-i, deleted after); report only.
+
+FIXES — all 6 VERIFIED live:
+- H2 drag-reorder: rows draggable; dragstart sets text/plain=id, file payload
+  guarded; row file-drops add exactly 1 track (no double add). Real drag
+  row1->row3 with 3 tracks: [B2,C,T]->[C,T,B2], current 0->2, same track
+  selected+playing, no re-render; drag back restores. Fixup matrix 18/18
+  (all from/to/current combos vs an independent splice oracle).
+- H3 seek: pointercancel/lostpointercapture/pointerup all clear state.seeking;
+  synthetic pointercancel mid-drag -> raf resumes writing #seek within 1s
+  (val 107 vs ratio 107, still tracking 1s later).
+- H1 visual_audit.py as committed from repo root: exit 0, 18/18 pixel checks,
+  numbers == agent F/H canonical (448/393 hint px, playhead 232 @ 0.0428,
+  641 note cols, 44 voice cols, spans 972, snapshots 2491).
+- H4 export visibility: initial wav+full -> Seconds+Timing display:none (inline
+  style, no hidden attr); 5-format x 2-scope matrix 10/10; #fileInput none;
+  with js/main.js blocked both wraps still none at first paint (inline style
+  survives module failure), [hidden] CSS holds for #fileInput.
+- H6 aria-pressed: #modeHw true/.active, #modeModern false at load; stays in
+  sync across clicks.
+- G2 toasts: lone KDT -> single 'need a .KDT + .VAB pair'; KDT+.VH -> single
+  'B2.VH: VAB body missing'; in-pipeline garbage -> 'Added 2 tracks · 1
+  skipped (reason)' with reason text present (need-pair and bad-magic both).
+
+SUITES (one run each): modernEngine.test.mjs ALL PASSED (1-9 incl. 8a/8b/8c,
+exit 0); compare.js --all 40/40 (exit 0); e2e_playwright.py 23/23 PASS exit 0;
+visual_audit.py 18/18 exit 0 (both invocation forms). Zero page/console errors
+in every probe. Suite runs regenerate the 4 tracked shots PNGs (known H7) —
+worktree restored to clean afterwards.
+
+NEW FINDINGS (2 MINOR — round 4 does not stop at CLEAN):
+1. MINOR js/main.js:101 vs 177-179 — extension-level rejects are NOT
+   consolidated: a non-KDT/VAB file in a multi-file drop still fires the old
+   per-file flash toast ('garbage.txt: not a KDT/VAB file') which is
+   overwritten ~ms later by 'Added 2 tracks'; the skip is not counted in the
+   summary, so the user never learns the file was skipped. Live toast sequence
+   (MutationObserver): ['garbage.txt: not a KDT/VAB file', 'Added 2 tracks'].
+   Same masking family as G2, left unfixed on this one path. Fix: push the
+   reason into reasons[] instead of toasting inline.
+2. MINOR js/main.js:768 — #seek pointerdown does not filter e.button/isPrimary
+   and nothing clears seeking on contextmenu: a trusted right-button press on
+   the slider (pointerdown button=2, no pointerup — the macOS
+   contextmenu-on-mousedown flow; proven live with mouse.down(right)) leaves
+   state.seeking=true with the knob frozen (val pinned 900 while ratio 84->91,
+   raf suppressed) until the next slider interaction. Windows/Linux right-click
+   self-clears (pointerup button=2 fires). Same freeze mode as H3, rarer
+   gesture. Fix: ignore non-primary mouse pointerdown / clear on contextmenu.
+
+INFO (no action): the 120ms debounced seek still fires after pointercancel
+(seekTimer only cleared by a later input — position follows the partial drag,
+consistent with the visible knob; unchanged by round 3). Dragging pure-numeric
+selected text equal to a track id (e.g. a .tnum '1') onto a row triggers an
+unintended reorder (drop parses text/plain to id). Both browser scripts leak
+the upload-demo symlink if they crash mid-run (no try/finally; normal path
+cleans up — verified).
+
+VERDICT: all six round-3 fixes correct and complete as specified; 2 new MINOR
+findings in the same areas (toast consolidation gap for foreign files; seek
+non-primary-button stick) — findings remain, no CRITICAL/MAJOR.
+
+### SESSION 6 — audit round 4 fixes (both MINORs fixed; suites green)
+- AGENT I verified all 6 round-3 fixes live (drag-reorder 18/18 splice oracle,
+  pointercancel, visual_audit 18/18 as committed, visibility matrix 10/10,
+  aria-pressed, toasts) and found 2 MINOR — both fixed:
+  I1: extension-level rejects (non-KDT/VAB files) now flow into the
+      consolidated reasons[] (single toast, counted in the summary).
+  I2: #seek pointerdown only accepts PRIMARY pointers; contextmenu also
+      clears the scrubbing flag (macOS-style swallowed pointerup can no
+      longer freeze the knob).
+- Re-verified: E2E 23/23 PASS, exit 0.
+- Remaining accepted INFO: seek debounce may apply a partial drag after
+  cancel (consistent with the visible knob); numeric-text drags onto rows can
+  reorder (harmless); tracked shot PNGs regenerate per run; browser test
+  scripts leak upload-demo only on mid-run crash.

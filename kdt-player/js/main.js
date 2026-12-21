@@ -94,11 +94,12 @@ function setStatus(msg) { $('#exportStatus').textContent = msg; }
  *  twice, once on #dropzone and once on window). */
 function addFiles(files) {
   const kdts = [], vabs = [];
+  const reasons = [];   // collected (a single toast() call overwrites earlier ones)
   for (const f of files) {
     const upper = f.name.toUpperCase();
     if (upper.endsWith('.KDT')) kdts.push(f);
     else if (upper.endsWith('.VAB') || upper.endsWith('.VH') || upper.endsWith('.VB')) vabs.push(f);
-    else toast(`${f.name}: not a KDT/VAB file`, 'bad');
+    else reasons.push(`${f.name}: not a KDT/VAB file`);
   }
   // concatenate split banks (.VH header + .VB body with matching stems)
   for (let i = vabs.length - 1; i >= 0; i--) {
@@ -132,7 +133,6 @@ function addFiles(files) {
 
   (async () => {
     let added = 0;
-    const reasons = [];   // collected (a single toast() call overwrites earlier ones)
     for (const it of items) {
       const kdtBytes = it.kdt ? new Uint8Array(await it.kdt.arrayBuffer()) : null;
       let vabBytes = null;
@@ -765,10 +765,16 @@ window.addEventListener('DOMContentLoaded', () => {
     updateTransport();
   });
 
-  $('#seek').addEventListener('pointerdown', () => { state.seeking = true; });
+  $('#seek').addEventListener('pointerdown', (e) => {
+    // only PRIMARY pointers start a scrub (a swallowed right-button pointerup
+    // must not freeze the knob — audit round 4, agent I finding 2)
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    state.seeking = true;
+  });
   $('#seek').addEventListener('pointerup', () => { state.seeking = false; });
   $('#seek').addEventListener('pointercancel', () => { state.seeking = false; });
   $('#seek').addEventListener('lostpointercapture', () => { state.seeking = false; });
+  $('#seek').addEventListener('contextmenu', () => { state.seeking = false; });
   let seekTimer = 0;
   $('#seek').addEventListener('input', (e) => {
     if (!state.player || !state.player.buffer || state.player.duration <= 0) return;
