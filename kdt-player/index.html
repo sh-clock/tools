@@ -15,8 +15,8 @@
     <h1>KDT <span>Player</span></h1>
   </div>
   <div class="mode">
-    <button id="modeHw" class="active" title="Byte-identical PlayStation SPU emulation">Hardware</button>
-    <button id="modeModern" title="Same driver, modern float synthesis (no console effects)">Modern</button>
+    <button id="modeHw" class="active" aria-pressed="true" title="Byte-identical PlayStation SPU emulation">Hardware</button>
+    <button id="modeModern" aria-pressed="false" title="Same driver, modern float synthesis (no console effects)">Modern</button>
   </div>
 </header>
 
@@ -87,10 +87,10 @@
             <option value="first">First N seconds</option>
           </select>
         </label>
-        <label id="expDurWrap" hidden>Seconds
+        <label id="expDurWrap" style="display:none">Seconds
           <input type="number" id="expDur" value="60" min="1" max="600" step="1">
         </label>
-        <label id="expTempoWrap" hidden>Timing
+        <label id="expTempoWrap" style="display:none">Timing
           <select id="expTempoMode">
             <option value="game">game timing</option>
             <option value="intended">intended timing</option>

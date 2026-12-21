@@ -177,6 +177,40 @@ def main():
         dbg2 = ev("() => window.__state.playlist[window.__state.current].name")
         check(st2 is not None, 'B5b: prev plays', str(dbg2))
 
+        # B6: playlist drag-reorder (restored in round 3 — row.draggable)
+        before = ev("() => window.__state.playlist.map(t=>t.name).join(',') + '|' + window.__state.current + '|' + document.querySelector('#trackTitle').textContent")
+        b_names, b_cur, b_title = before.split('|')
+        try:
+            page.drag_and_drop('#playlist .track:nth-of-type(1)', '#playlist .track:nth-of-type(3)')
+            time.sleep(0.3)
+            after = ev("() => window.__state.playlist.map(t=>t.name).join(',') + '|' + window.__state.current + '|' + document.querySelector('#trackTitle').textContent")
+            a_names, a_cur, a_title = after.split('|')
+            check(a_names != b_names, 'B6a: drag-reorder changed the order', f'{b_names} -> {a_names}')
+            # the selected track must remain selected across the reorder
+            check(a_title == b_title,
+                  'B6b: the selected track stays selected across the reorder', f'{b_title} -> {a_title}')
+            # put it back
+            page.drag_and_drop('#playlist .track:nth-of-type(3)', '#playlist .track:nth-of-type(1)')
+            time.sleep(0.3)
+        except Exception as e:
+            check(False, 'B6: drag-reorder', str(e))
+
+        # B7: a FILE drop onto a playlist ROW is an add, not a swallowed event
+        n_before = ev("() => window.__state.playlist.length")
+        page.evaluate("""async () => {
+          const dt = new DataTransfer();
+          for (const f of ['B2.KDT','B2.VAB']) {
+            const r = await fetch('/upload-demo/' + f);
+            dt.items.add(new File([await r.arrayBuffer()], f));
+          }
+          document.querySelector('#playlist .track')
+            .dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer:dt}));
+          await new Promise(r => setTimeout(r, 500));
+        }""")
+        check(ev("() => window.__state.playlist.length") == n_before + 1,
+              'B7: file drop on a playlist row adds the track',
+              f'{n_before} -> {ev("() => window.__state.playlist.length")}')
+
         # ------------------------------------------------------------ C
         page.click('#modeModern')
         st = wait_playing(150000, 'C1')
@@ -208,12 +242,16 @@ def main():
         # engine's buffer, not the old one (audit round 1, MAJOR)
         page.click('#btnPlay')            # pause
         page.wait_for_function("() => !window.__state.player.playing", timeout=10000)
+        time.sleep(0.3)                   # let the freeze settle (audit round 3: no race)
+        pre = ev("() => window.__state.player.positionSeconds")
+        check(pre > 0.2, 'C3a: paused at a measurable position', f'pos={pre:.2f}')
         page.click('#modeHw')              # modern -> hw while paused
         page.wait_for_function(
             "() => !window.__state.rendering && window.__state.cache !== null && window.__state.cache.key.split('|')[0] === 'hw'",
             timeout=150000)
         paused_pos = ev("() => window.__state.player.positionSeconds")
-        check(paused_pos > 0.5, 'C3a: paused re-render kept the paused position', f'pos={paused_pos:.2f}')
+        check(abs(paused_pos - pre) < 0.35, 'C3a: paused re-render kept the paused position',
+              f'pre={pre:.2f} post={paused_pos:.2f}')
         page.click('#btnPlay')            # resume
         page.wait_for_function("() => window.__state.player.playing", timeout=10000)
         time.sleep(1.2)

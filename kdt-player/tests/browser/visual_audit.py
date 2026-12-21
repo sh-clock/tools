@@ -27,9 +27,9 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-HERE = pathlib.Path(__file__).resolve().parent            # kdt-player/scripts
-ROOT = HERE.parent                                        # kdt-player/
-SHOTS = ROOT / 'tests' / 'browser' / 'shots'
+HERE = pathlib.Path(__file__).resolve().parent            # kdt-player/tests/browser
+ROOT = HERE.parent.parent                                 # kdt-player/
+SHOTS = HERE / 'shots'
 UP = pathlib.Path(os.environ.get('KDT_UPLOAD_DIR', '/home/z/my-project/upload'))
 
 JS_CANVAS_AUDIT = r"""() => {

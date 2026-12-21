@@ -1243,3 +1243,245 @@ truncation; mode-button a11y still open), 2 INFO. State: PASS with follow-ups.
   (incl. stronger C3b with pcm identity). Agent F's pixel audit: 18/18
   (playhead position/extent, note rectangles, meter colors, spectrum gradient,
   empty states, resize) — screenshots under tests/browser/shots/.
+
+### AUDIT AGENT H (round 3 sweep) — 2026-12-21
+Final cross-cutting sweep with fresh eyes: js/export/* interaction with the
+session-6 pipeline, viz/render-loop seek lifecycle, css/index.html, worktree
+hygiene, WORKLOG accuracy, full re-run of every suite. REPORT ONLY.
+Method: full reads (export modules, main.js, visualizer.js, player.js,
+fulltrack.js, style.css, index.html); live Playwright/CDP probes from OUTSIDE
+the repo (/home/z/audit-h — nothing added to the worktree): seek pointer
+lifecycle (mouse-outside release, trusted touch drag → pointercancel, keyboard
+arrows while stuck), [hidden]-vs-display computed styles for every format/scope
+combo with the module blocked and loaded, playlist drag-reorder (with a
+draggable=true control run), file-drop onto playlist rows.
+
+FINDINGS (new):
+1. MAJOR tests/browser/visual_audit.py:30-32 — the committed pixel-audit
+   harness CANNOT run: it was relocated from kdt-player/scripts/ to
+   kdt-player/tests/browser/ without updating the path math (comments still
+   say "kdt-player/scripts"). ROOT = HERE.parent serves kdt-player/tests/ as
+   the web root → GET /index.html is a 404 → the first evaluate dies on a null
+   #vizRoll ("Cannot read properties of null (reading 'getBoundingClientRect')").
+   SHOTS (ROOT/'tests'/'browser'/'shots' = tests/tests/browser/shots) is wrong
+   too. PROVEN: committed script crashes as above; a copy with ONLY
+   ROOT=HERE.parent.parent + SHOTS=HERE/'shots' changed runs the page and
+   passes 18/18 with the SAME numbers agent F recorded (so the page is fine;
+   the committed script has never passed). Fix = 2 lines.
+2. MAJOR js/main.js:226-259 (renderPlaylist) + README.md:40 — playlist
+   DRAG-REORDER is dead: rows never get the draggable attribute, so dragstart
+   can never fire and the row dragstart/dragover/drop handlers (and the
+   reorder logic + current-index fixups) are unreachable. README promises
+   "drag-reorder". PROVEN live: real drag_and_drop row1→row3 → 0 dragstart
+   events, order unchanged, .draggable===false on every row; CONTROL: with
+   draggable=true injected, the SAME drag fires dragstart=1 and reorders
+   (B2,C,T → C,T,B2) — one-line root cause (row.draggable = true), handlers
+   themselves are correct.
+3. MAJOR js/main.js:755-756 — seek dragging flag can get STUCK true: only a
+   pointerup ON #seek clears state.seeking; there is no pointercancel /
+   lostpointercapture handler. On touch devices a scroll gesture that starts
+   on the seek bar makes Chromium pointercancel the drag → flag stuck → the
+   RAF loop (main.js:522) stops updating the knob INDEFINITELY (slider frozen,
+   misleading position; keyboard ±5s seeks also stop moving it) until the user
+   completes another tap/click on the slider. PROVEN live with a trusted CDP
+   touch drag downward on #seek: events = pointerdown:touch →
+   pointercancel:touch → lostpointercapture:touch; state.seeking stayed true,
+   sliderVal 500 vs advancing posRatio 530, and ArrowRight moved pos but not
+   the knob. NOT a false positive for mouse users: mouse drag released
+   OUTSIDE the slider is safe (Chromium's range input implicitly captures the
+   pointer — verified: seeking=false, tracking resumes). Fix: also clear on
+   pointercancel/lostpointercapture (or explicit setPointerCapture + same).
+4. MINOR css/style.css:217-220 vs index.html:90,93 — the round-2 F1 fix masked
+   but did not remove the conflict: `.expgrid label{display:flex}` still
+   defeats the UA [hidden] rule on #expDurWrap/#expTempoWrap. PROVEN live:
+   with the JS module blocked both compute display:flex (visible) despite
+   hidden; with the inline style stripped, [hidden] alone yields flex.
+   Post-init every format/scope combo is correct via inline styles (verified
+   table: wav/flac/mp3×full/first, mid, sf2). Residual impact: a first-paint
+   flash of the Seconds/Timing rows before the deferred module runs, and a
+   wrong panel if the module ever fails to load. Cleaner fix: add
+   `[hidden]{display:none!important}` or drop the author display for hidden
+   labels.
+5. MINOR js/main.js:243-256 — file drops ONTO a playlist row are swallowed:
+   the row's drop handler (reorder-only, reads text/plain) does
+   preventDefault+stopPropagation and then no-ops on a files payload, so the
+   window-level add path never fires. PROVEN live: DragEvent drop of
+   B2.KDT+B2.VAB on row 2 → playlist count stays 3 (drop works everywhere
+   else, e2e A). Contradicts the "single drop path for the whole window" note
+   (main.js:734-735). Fix: in the row drop handler, fall through to addFiles
+   when e.dataTransfer.files.length > 0.
+6. MINOR index.html:18-19 — the active #modeHw has no aria-pressed in the
+   initial HTML (JS sets it only on click, main.js:774-779), so on first load
+   the mode state is invisible to AT. WORKLOG round-2 claim "F5: mode buttons
+   now carry aria-pressed" is only true after first interaction.
+7. MINOR (hygiene) worktree — after a full suite run, 5 of the 8 TRACKED
+   evidence PNGs under tests/browser/shots/ are modified (f-empty-full,
+   f-export, f-playing-full, f-vizrow, player-playing) — screenshots vary per
+   run; tracked artifacts + regenerate-on-run don't mix (gitignore or
+   re-commit per evidence round). Also UNTRACKED kdt-player/scratch_d1_probe.mjs
+   (mtime 11:49, "AUDIT-G round-3 scratch probe (D1) — DELETE AFTER RUN") was
+   left behind by a concurrent agent G; tree was clean at sweep start (11:47).
+
+INFO (no action): midiExport.js:381 velocityWarp is API-only (the UI never
+passed it — session 6 removed the only caller, the old SpessaSynth path);
+externally played .mid+.sf2 pairs get square-law dynamics. modernSpu output is
+unclamped float by design ("no saturation") — /32768 normalization +
+floatToInt16 hard-clip at ±1 on export is consistent and documented.
+addFiles' "1 added + N skipped" toast hides the skip count. prev() while
+paused >3 s seeks to 0 without refreshing #timeNow/viz until resume (same
+accepted family as E10). Export modules are untouched since their own audits
+(git log) and their interaction with the new pipeline verified: floatToInt16
+exact int16 round-trip (test 9), layerConfig row/mask/authored shape matches
+midiExport's baking, tempoMode values game/intended match, 24-bit WAV
+pcm*256 is exact (−32768*256 = 0x800000), mp3/flac/wav quality option values
+all legal at 44100.
+
+WORKLOG spot-check (last 3 entries, 5 claims): D1/test-8c numbers exact (frame
+90 −16140.41 vs −12953.60, suite output identical) ✓; E1 rendering-flag owner
+catch ✓; E2 pendingRestore ✓; F1 Seconds-row inline display ✓ (live-verified);
+F5 aria-pressed PARTIAL (see 6) ✗-ish; round-2 "pixel audit 18/18" is true of
+the PAGE but not reproducible with the committed script (see 1).
+
+SUITE RESULTS (this sweep, all from a clean checkout state):
+- node tests/node/compare.js --all → 40/40 PASS (byte-identical)
+- node tests/node/modernEngine.test.mjs → ALL PASSED (1-4, 5, 6, 7, 8a, 8b,
+  8c, 9)
+- midiExport.test.mjs → ALL TESTS PASSED (4450 checks);
+  midiExport.driverCheck.mjs → DRIVER CROSS-CHECK PASSED (all files/tracks)
+- sf2Export.test.mjs → ALL TESTS PASS (TinySoundFont: 90 SF2s, 349 notes,
+  308/308 audible presets)
+- flacEncoder.test.mjs → ALL PASSED (491/0); mp3Export.test.mjs → ALL PASSED
+  (48/0)
+- stress_corpus.test.mjs → corpus: 40 pass, 0 fail
+- e2e_playwright.py → ALL browser E2E tests PASSED (A-F, zero page/console
+  errors, C3b pcm identity)
+- visual_audit.py as committed → CRASHES (finding 1); corrected-path copy:
+  18/18 pixel checks — empty: roll hint 448 px / spectrum hint 393 px / 0
+  playhead px / 0 spans / analyser null; playing (B2 hw 4.7 s / 83 s):
+  playhead 232/232 px at 0.0428 (want 0.043), notes 641 cols / 14,227 px,
+  voices 44 cols / 2,117 px, spectrum 130 cols / 8,121 px, spans 972,
+  snapshots 2,491, analyser attached; resized 232/232 px at 0.0561
+  (want 0.057); zero page errors.
+
+VERDICT: no CRITICAL; the shipped page behavior is sound end-to-end (every
+suite green; pixel audit 18/18 once run from the right root). Three MAJOR
+follow-ups: (1) visual_audit.py's 2-line path fix so the committed pixel gate
+actually runs; (2) restore drag-reorder (row.draggable = true — handlers
+already correct); (3) clear state.seeking on pointercancel/lostpointercapture
+so a touch scroll over the seek bar can't freeze the knob. State: PASS with
+follow-ups.
+
+### AUDIT AGENT G (round 3 verification) — 2026-12-21
+Verification-only pass on commit f28f0fa (round-2 fixes), live evidence for
+each, plus a short adjacent-regression hunt. REPORT ONLY — no code changed;
+all probes were run from scratch files OUTSIDE the repo (/home/z/audit-g-*,
+deleted after; the one in-repo D1 probe was deleted too — noted by agent H).
+
+VERIFIED (live evidence per fix):
+- D1 modernSpu walk-order lookahead: code read (modernSpu.js:167-187: loop-end
+  flags&1 → repeat address if flags&2, zeros for one-shot; linear+2 otherwise;
+  0x0E write invalidates at :347). modernEngine.test.mjs 8c PASS (frame 90
+  −16140.41 post-jump vs −12953.60 linear-next). EXTRA PROBE (one-shot VAG,
+  end flags 0x01 no 0x02, garbage at the linear-next address): _next zeroed
+  while playing the end block (linear-next block decodes non-zero
+  [0,−4096,4096,…] so the zeroing is proven walk-order, not empty RAM);
+  0x0E write → _nextValid=0; after the boundary adsr_phase=Off (forceOff),
+  endx bit set, 27/27 silent frames. VERIFIED.
+- E1 render-error cleanup: crafted VAB with byte0=0x70 + valid length but
+  fsize=0x7F000000 → passes add-time validation (track added), engine throws
+  'SdVabOpenHeadSticky failed'. Live: rendering=false, state._render=null,
+  #btnPlay enabled showing '▶', #btnNext enabled, #exportStatus='ready' (not
+  stuck at 'rendering…'), toast 'Playback failed: …'; second play attempt
+  equally graceful; EXPORT on the same corrupt track → 'export failed' +
+  transport usable. VERIFIED for play + export callers.
+- E2 pendingRestore: B2 hw playing @5.01 s → layer 1 off (rendering=true,
+  pendingRestore={pos:5.02,playing:true}) → 1 s later layer 2 off → settles
+  PLAYING at 5.02 s (not 0), mask 0x7C (both applied), pendingRestore=null.
+  Paused @5.06 s → modeModern → rendering=true → 1 s later modeHw → settles
+  PAUSED at exactly 5.06 s, cache 'hw|0|124|1', pendingRestore=null. VERIFIED.
+- E3 export revalidation: B2 current+cached, #btnExport clicked, track C row
+  clicked at +5 ms (inside the 30 ms yield): final status EXACTLY 'export
+  cancelled — track changed', URL.createObjectURL never called (no blob), C
+  playing afterwards. VERIFIED.
+- F1 Seconds-row visibility: initial (wav+full) display:none/height 0; full
+  5-format × 2-scope matrix = 10/10 correct (visible iff wav/flac/mp3 AND
+  scope=first); adjacent rows consistent (Length/Quality iff audio, Timing iff
+  mid). VERIFIED. (Agent H #4 documents the residual CSS/[hidden] conflict —
+  post-init behavior is correct.)
+- F2 removeItem ordering: (a) 3 tracks playing the 3rd (T) → removed: playlist
+  [B2,C], current=1, title 'C', playback stopped, zero .playing rows, #btnPlay
+  enabled, cache cleared; (b) current-of-3 (B2, playing) removed → [C,T],
+  current=0, title 'C' (no stale title); (c) removed down to empty → current
+  −1, title '—', meta hint, #btnPlay/#btnNext/#btnPrev disabled, layers 'load
+  a track'. VERIFIED.
+- F3 lone-.VH rejection: B2.KDT + B2.VH (0x1820 bytes) → NO track added;
+  per-record MutationObserver on #toast proves the sequence
+  ['B2.VH: VAB body missing (header-only file?)', 'Need a .KDT + .VAB pair'];
+  same for a .VAB truncated to vhSize+8; lone .VH alone → no track; valid pair
+  afterwards still accepted (1 track). VERIFIED (rejection + toast fires; see
+  finding 2 — the specific toast is immediately overwritten).
+- F5 mode-button aria-pressed: PARTIAL. After clicks, aria-pressed true/false
+  matches the active class in both directions (live). At page load, however,
+  #modeHw has class 'active' with NO aria-pressed attribute (null) and
+  #modeModern likewise — the initial HTML never sets them (index.html:18-19;
+  JS only sets them in the click handler, main.js:774-779). Matches agent H
+  finding 6.
+
+SUITE RESULTS (this round):
+- node tests/node/modernEngine.test.mjs → ALL PASSED (incl. 8c)
+- node tests/node/compare.js --all → 40/40 passed
+- python3 tests/browser/e2e_playwright.py → run 1: 17/18 (C3a FAIL pos=0.39);
+  run 2: ALL PASSED (C3a pos=0.89) — C3a is flaky (finding 3)
+- EXTRA (D1 regression net): stress_corpus.test.mjs → 40/40 pass, 0 fail
+  (both engines, full corpus, event parity)
+
+NEW FINDINGS:
+1. (LOW, a11y — F5 gap, = agent H #6) index.html: #modeHw carries .active but
+   no aria-pressed on first load; AT sees no pressed state until the first
+   mode click. Fix: aria-pressed="true"/"false" in the initial HTML (or set
+   both at DOMContentLoaded).
+2. (MINOR, UX — F3 toast masking) addFiles' per-item rejection toast
+   ('<file>: VAB body missing (header-only file?)') is always overwritten in
+   the same tick by the trailing summary toast ('Need a .KDT + .VAB pair' when
+   nothing was added, 'Added N tracks' otherwise) — proven by the toast
+   sequence above; the user only ever sees the generic message. Rejection
+   itself works. Fix: skip the generic toast when a per-item toast already
+   fired (or queue toasts).
+3. (MINOR, test quality) e2e C3a 'paused re-render kept the paused position'
+   is racy: its pos>0.5 assertion races wait_playing's 0.5 s poll — observed
+   0.39 (FAIL) then 0.89 (PASS) on consecutive runs. The APP preserved the
+   position both times (never 0; my E2h probe independently proved the paused
+   path with paused@5.06 → 5.06). The C3 pause click also lands during C2's
+   re-render where togglePlayPause is a documented no-op, so the 'paused'
+   premise itself is timing-dependent. Fix: capture the position right after
+   the pause lands and assert pos≈captured, or wait until pos>1 before
+   pausing.
+
+VERDICT: 7 of 8 fixes fully VERIFIED live (D1, E1, E2, E3, F1, F2, F3);
+F5 PARTIAL (works on interaction, missing aria-pressed in the initial HTML).
+No app-level regressions found in the changed areas; three minor follow-ups
+above (N1 = agent H #6, N2/N3 new). State: PASS with follow-ups.
+
+### SESSION 6 — audit round 3 fixes (all applied; every suite re-verified)
+- AGENT G verified 7/8 round-2 fixes live (D1/E1/E2/E3/F1/F2/F3 all VERIFIED
+  with probes; one-shot lookahead zeroing + forceOff proven; corrupt-VAB
+  export no longer bricks the transport; double layer-toggle keeps position
+  5.02s playing; export track-change abort works; Seconds row 10/10 matrix;
+  removeItem paths; lone-.VH rejection with toast).
+- AGENT H found 3 MAJOR (all fixed):
+  H1 visual_audit.py had wrong path math after relocation (never ran as
+  committed) — fixed (ROOT/SHOTS); it now runs: 18/18 pixel checks.
+  H2 playlist drag-reorder was DEAD (row.draggable lost in the session-6
+  rewrite — handlers were fine) — restored + E2E B6 (reorder + selection
+  follows) added; file drops on a row now ADD instead of being swallowed
+  (E2E B7).
+  H3 state.seeking could stick true on touch (pointercancel) freezing the
+  seek knob — pointercancel/lostpointercapture handlers added.
+  H4 [hidden] conflict fixed properly: [hidden]{display:none!important} +
+  the two export labels now use style="display:none" (JS owns visibility).
+  H6 initial aria-pressed added to the mode buttons (index.html).
+  G2 addFiles toasts consolidated (single combined toast; no more masking).
+  G3 E2E C3a race removed (compares pre/post positions, 0.35s tolerance).
+- FINAL STATE after round 3: modernEngine ALL PASS (1-9 incl. 8a/8b/8c),
+  goldens 40/40, corpus 40/40, all exporter suites, Playwright E2E 23/23
+  PASS (A,B1-B7,C1-C3,D,E1-E3,F), visual_audit 18/18 pixel checks.

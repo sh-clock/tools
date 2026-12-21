@@ -58,6 +58,9 @@ button { font: inherit; }
 /* thin scrollbars (Snae app.css) */
 * { scrollbar-width: thin; scrollbar-color: rgba(154, 143, 128, .3) transparent; }
 
+/* the UA [hidden] rule must win over any author display rule (audit H4) */
+[hidden] { display: none !important; }
+
 /* ---- header ---- */
 .top {
   display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;

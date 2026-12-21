@@ -131,7 +131,8 @@ function addFiles(files) {
   }
 
   (async () => {
-    let added = 0, skipped = 0;
+    let added = 0;
+    const reasons = [];   // collected (a single toast() call overwrites earlier ones)
     for (const it of items) {
       const kdtBytes = it.kdt ? new Uint8Array(await it.kdt.arrayBuffer()) : null;
       let vabBytes = null;
@@ -143,14 +144,14 @@ function addFiles(files) {
           vabBytes.set(a); vabBytes.set(b, a.length);
         } else vabBytes = new Uint8Array(await it.vab.arrayBuffer());
       }
-      if (!kdtBytes || !vabBytes) { skipped++; continue; }
+      if (!kdtBytes || !vabBytes) { reasons.push(`need a .KDT + .VAB pair`); continue; }
       // validate
       const m = String.fromCharCode(kdtBytes[0], kdtBytes[1], kdtBytes[2], kdtBytes[3]);
-      if (m !== 'KDT1' && m !== 'KDT ') { toast(`${it.kdt.name}: not a KDT file`, 'bad'); skipped++; continue; }
-      if (kdtBytes.length < 0x10) { toast(`${it.kdt.name}: KDT too small`, 'bad'); skipped++; continue; }
+      if (m !== 'KDT1' && m !== 'KDT ') { reasons.push(`${it.kdt.name}: not a KDT file`); continue; }
+      if (kdtBytes.length < 0x10) { reasons.push(`${it.kdt.name}: KDT too small`); continue; }
       const tracks = new DataView(kdtBytes.buffer, kdtBytes.byteOffset).getUint32(12, true);
-      if (tracks > 32) { toast(`${it.kdt.name}: invalid track count ${tracks}`, 'bad'); skipped++; continue; }
-      if (vabBytes[0] !== 0x70) { toast(`${it.vab.name}: not a VAB file`, 'bad'); skipped++; continue; }
+      if (tracks > 32) { reasons.push(`${it.kdt.name}: invalid track count ${tracks}`); continue; }
+      if (vabBytes[0] !== 0x70) { reasons.push(`${it.vab.name}: not a VAB file`); continue; }
       // the VAB body must exist: the file must cover the header (0xA20 +
       // ps*0x200, exactly as the engine computes it) plus at least one ADPCM
       // block — a lone .VH (header-only) fails here
@@ -158,8 +159,8 @@ function addFiles(files) {
         const vh = VabHdr.read(vabBytes, 0);
         const vhSize = 0xA20 + vh.ps * 0x200;
         if (vabBytes.length < vhSize + 16) {
-          toast(`${it.vab.name}: VAB body missing (header-only file?)`, 'bad');
-          skipped++; continue;
+          reasons.push(`${it.vab.name}: VAB body missing (header-only file?)`);
+          continue;
         }
       }
       state.playlist.push({
@@ -174,11 +175,12 @@ function addFiles(files) {
     if (added) {
       renderPlaylist();
       toast(added > 1
-        ? `Added ${added} tracks${skipped ? ' · ' + skipped + ' skipped' : ''}`
-        : 'Added 1 track');
+        ? `Added ${added} tracks${reasons.length ? ' · ' + reasons.length + ' skipped (' + reasons[0] + ')' : ''}`
+        : `Added 1 track${reasons.length ? ' · ' + reasons[0] : ''}`);
       if (state.current < 0) select(0);
+    } else if (reasons.length) {
+      toast(reasons[0], 'bad');
     }
-    if (skipped && !added) toast('Need a .KDT + .VAB pair', 'bad');
   })();
 }
 
@@ -227,6 +229,7 @@ function renderPlaylist() {
     const row = document.createElement('div');
     row.className = trackRowClass(i);
     row.dataset.id = t.id;
+    row.draggable = true;   // playlist drag-reorder (dragstart below)
     row.innerHTML = `
       <span class="tnum">${i + 1}</span>
       <span class="tname" title="${esc(t.name)}.KDT + .VAB">${esc(t.name)}</span>
@@ -238,10 +241,20 @@ function renderPlaylist() {
       select(i);
       playFrom(0);          // modern player behavior: click plays
     });
-    row.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', String(t.id)));
+    row.addEventListener('dragstart', (e) => {
+      if (e.dataTransfer.files && e.dataTransfer.files.length) return;  // file drops are not reorders
+      e.dataTransfer.setData('text/plain', String(t.id));
+    });
     row.addEventListener('dragover', (e) => e.preventDefault());
     row.addEventListener('drop', (e) => {
       e.preventDefault();
+      // a FILE drop on a row is an add, not a reorder (the row handler must
+      // not swallow it — audit round 3, agent H finding 5)
+      if (e.dataTransfer.files && e.dataTransfer.files.length) {
+        e.stopPropagation();
+        addFiles(e.dataTransfer.files);
+        return;
+      }
       e.stopPropagation();
       const dragId = parseInt(e.dataTransfer.getData('text/plain'));
       const from = state.playlist.findIndex(x => x.id === dragId);
@@ -754,6 +767,8 @@ window.addEventListener('DOMContentLoaded', () => {
 
   $('#seek').addEventListener('pointerdown', () => { state.seeking = true; });
   $('#seek').addEventListener('pointerup', () => { state.seeking = false; });
+  $('#seek').addEventListener('pointercancel', () => { state.seeking = false; });
+  $('#seek').addEventListener('lostpointercapture', () => { state.seeking = false; });
   let seekTimer = 0;
   $('#seek').addEventListener('input', (e) => {
     if (!state.player || !state.player.buffer || state.player.duration <= 0) return;
