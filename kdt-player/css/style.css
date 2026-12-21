@@ -72,9 +72,8 @@ h1 span{color:var(--acc)}
 .tdel{background:none;border:none;color:var(--fg-faint);cursor:pointer;font-size:12px;padding:2px 5px;border-radius:4px}
 .tdel:hover{color:var(--bad);background:rgba(216,106,106,.1)}
 
-.channels{display:grid;grid-template-columns:repeat(8,1fr);gap:6px}
-@media (max-width:1400px){.channels{grid-template-columns:repeat(8,1fr)}}
-.chstrip{background:var(--bg2);border:1px solid var(--line);border-radius:7px;padding:5px 4px 6px;text-align:center}
+.channels{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.chstrip{background:var(--bg2);border:1px solid var(--line);border-radius:7px;padding:5px 4px 6px;text-align:center;min-width:0;overflow:hidden}
 .chhead{display:flex;justify-content:space-between;align-items:center;padding:0 2px}
 .chnum{font:10px var(--mono);color:var(--fg-faint)}
 .chprog{font:10px var(--mono);color:var(--acc2)}
@@ -140,3 +139,5 @@ h1 span{color:var(--acc)}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .toast.ok{border-color:var(--ok)}
 .toast.bad{border-color:var(--bad)}
+
+.about a{word-break:break-word}

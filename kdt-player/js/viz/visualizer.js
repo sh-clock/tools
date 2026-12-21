@@ -160,13 +160,18 @@ export class Visualizer {
       const bh = (H - 30) * h;
       ctx.fillStyle = v.on ? this._palette[(v.chan || 0) % 16] : '#232b36';
       ctx.fillRect(x + 2, H - 24 - bh, colW - 4, Math.max(v.on ? 2 : 0, bh));
-      // note label
+      // note label (adaptive: note name always, channel only when columns are wide)
       if (v.on && v.note) {
         ctx.fillStyle = '#aeb9c6';
-        ctx.font = '8px monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(NOTE_NAMES[v.note % 12] + (Math.floor(v.note / 12) - 1), x + colW / 2, H - 12);
-        ctx.fillText('ch' + v.chan, x + colW / 2, H - 2);
+        if (colW >= 30) {
+          ctx.font = '8px monospace';
+          ctx.fillText(NOTE_NAMES[v.note % 12] + (Math.floor(v.note / 12) - 1), x + colW / 2, H - 12);
+          ctx.fillText('ch' + v.chan, x + colW / 2, H - 2);
+        } else if (colW >= 18) {
+          ctx.font = '7px monospace';
+          ctx.fillText(NOTE_NAMES[v.note % 12] + (Math.floor(v.note / 12) - 1), x + colW / 2, H - 8);
+        }
         ctx.textAlign = 'left';
       }
     }
