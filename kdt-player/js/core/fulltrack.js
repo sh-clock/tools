@@ -3,18 +3,23 @@
 // Renders from t=0 until the sequence's natural end:
 //   - looping KDTs: until the FIRST loop-back (the moment the driver rewinds
 //     to its loop point — i.e. the whole song as heard once) — detected via
-//     engine.looped (set in engine.tick from the track-0 position rewind).
+//     engine.looped (set in engine.tick from any track position rewinding).
 //   - non-looping sequences: until SEQ_END (all tracks EOF).
 // then stops the sequencer (keys off → releases) and continues rendering the
-// release/reverb tail until silence (0.5 s) or a 10 s cap.
+// release/reverb tail until silence (0.5 s) or a 10 s cap. The 480 s total
+// cap ALSO enters the tail phase (a truncated song still gets its release).
 //
 // Rendering advances in 1/30 s steps so the 30 Hz voice snapshots are EXACT
-// (state read at the step boundary, after advancing to that time). The UI is
-// kept responsive by yielding every ~0.5 s of audio (same pattern the previous
-// export path used; measured max main-thread gap ~57 ms).
+// (state read at the step boundary, after advancing to that time; the t=0
+// snapshot is taken before any audio). The UI is kept responsive by yielding
+// every ~0.5 s of audio (measured max main-thread gap ~57 ms).
 //
-// Output: Float32Array interleaved L/R @ 44100 Hz (HW Int16 output converted
-// losslessly with /32768; modern output is already Float32).
+// Cancellation: pass `signal` ({cancelled:false}); a cancelled render throws
+// at the next step boundary — used by the app to supersede in-flight renders.
+//
+// Output: Float32Array interleaved L/R @ 44100 Hz in ±1 scale (HW Int16 output
+// converted losslessly with /32768; the modern backend emits int16-scale
+// Float32, also /32768 — one scale for player, exports and silence detection).
 
 import { HwEngine, ModernEngine } from './engine.js';
 import { LayerConfig } from './layers.js';
@@ -29,12 +34,18 @@ const TAIL_MAX_SECONDS = 10;
 const TAIL_SILENCE_STEPS = 15;      // 0.5 s of consecutive silent steps
 const SILENCE_THRESHOLD = 1e-4;     // float amplitude (~3 int16 LSB)
 const MAX_TOTAL_SECONDS = 480;      // pathological guard (no loop, no EOF)
+const MAX_STEPS = 400000;           // belt-and-braces loop guard (3.7 h of steps)
+
+export class RenderCancelled extends Error {
+  constructor() { super('render cancelled'); }
+}
 
 export async function renderFullTrack({
   kdt, vab, layerConfig,
   mode = 'hw',                     // 'hw' | 'modern'
   onProgress = null,                // ({phase:'render'|'tail'|'done', seconds}) => void
   onYield = null,                   // async () => void, called every ~0.5 s
+  signal = null,                    // {cancelled:false} — abort at the next step
 }) {
   const engine = mode === 'modern' ? new ModernEngine() : new HwEngine();
   engine.layerConfig = layerConfig || new LayerConfig(0, 0x7F, false);
@@ -43,7 +54,7 @@ export async function renderFullTrack({
   engine.load(kdt, vab);
   engine.play();
 
-  // growing output buffer (interleaved Float32)
+  // growing output buffer (interleaved Float32, ±1 scale)
   let pcm = new Float32Array(1 << 18);
   let pcmLen = 0;                    // in SAMPLES (frames*2)
   const ensure = (n) => {
@@ -69,30 +80,32 @@ export async function renderFullTrack({
     }
     snapshots.push({ t, data });
   };
+  // the t=0 snapshot is the state BEFORE any audio (all voices off)
+  takeSnapshot(0);
+  let nextSnapT = STEP_SECONDS;
 
   const totalSeconds = () => (pcmLen >> 1) / SAMPLE_RATE;
 
-  let ended = false;                 // loop-back or SEQ_END seen
+  let ended = false;                 // loop-back or SEQ_END or cap seen
   let tailSteps = 0;
   let silentSteps = 0;
   let stepCount = 0;
   let phase = 'render';
-  let nextSnapT = 0;
 
   const report = () => {
     if (onProgress) onProgress({ phase, seconds: totalSeconds() });
   };
 
-  while (totalSeconds() < MAX_TOTAL_SECONDS) {
+  for (;;) {
+    if (signal && signal.cancelled) throw new RenderCancelled();
+    if (++stepCount > MAX_STEPS) break;         // belt-and-braces guard
+
     // advance exactly one step
     const targetSysclk = Math.floor(((pcmLen >> 1) + STEP_FRAMES) * SYSCLK_PER_SAMPLE);
     engine.advanceTo(targetSysclk);
     const raw = engine.takeOutput();
     let chunk = null;               // normalized (±1) floats, interleaved
     if (raw.length > 0) {
-      // normalize BOTH backends to ±1 (x/32768): HW emits Int16 (exact
-      // round-trip), the modern backend emits int16-scale Float32 — one
-      // scale for the player, exports and silence detection.
       chunk = new Float32Array(raw.length);
       for (let i = 0; i < raw.length; i++) chunk[i] = raw[i] / 32768;
       ensure(chunk.length);
@@ -106,12 +119,13 @@ export async function renderFullTrack({
       nextSnapT += STEP_SECONDS;
     }
 
-    stepCount++;
     if (stepCount % STEPS_PER_PROGRESS === 0) report();
     if (onYield && stepCount % STEPS_PER_YIELD === 0) await onYield();
+    if (signal && signal.cancelled) throw new RenderCancelled();
 
     if (!ended) {
-      if (engine.looped || engine.status === SEQ_END) {
+      if (engine.looped || engine.status === SEQ_END ||
+          totalSeconds() >= MAX_TOTAL_SECONDS - 1e-9) {
         ended = true;
         engine.stop();               // keys off → releases; ticks stop
         phase = 'tail';
@@ -137,11 +151,15 @@ export async function renderFullTrack({
 
   engine.stop();
 
-  if (onProgress) onProgress({ phase: 'done', seconds: totalSeconds() });
+  // exact-size copy (do not retain the up-to-2x growth buffer)
+  const out = new Float32Array(pcmLen);
+  out.set(pcm.subarray(0, pcmLen));
+
+  if (onProgress) onProgress({ phase: 'done', seconds: (out.length >> 1) / SAMPLE_RATE });
   return {
-    pcm: pcm.subarray(0, pcmLen),
+    pcm: out,
     sampleRate: SAMPLE_RATE,
-    duration: totalSeconds(),
+    duration: (out.length >> 1) / SAMPLE_RATE,
     events,
     snapshots,
     engine: mode,                    // 'hw' | 'modern'

@@ -121,7 +121,8 @@ h1 span { color: var(--primary); }
 .dropzone:hover, .dropzone.over, .dropzone:focus-visible {
   border-color: var(--primary);
   background: rgba(247, 189, 72, .06);
-  outline: none;
+  /* focus ring comes from the global :where(:focus-visible) rule — the
+     border+bg change is the dropzone's own affordance (audit C finding 5) */
 }
 .dz-title { font-weight: 600; font-size: 15px; }
 .dz-title b { color: var(--primary); }

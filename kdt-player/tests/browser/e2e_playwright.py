@@ -46,7 +46,15 @@ def check(cond, label, detail=''):
 
 
 def main():
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8921
+    # default: pick a free ephemeral port (a lingering socket from a previous
+    # run must not break the suite)
+    if len(sys.argv) > 1:
+        port = int(sys.argv[1])
+    else:
+        s = socket.socket()
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+        s.close()
     for f in ('B2.KDT', 'B2.VAB', 'C.KDT', 'C.VAB', 'T.KDT', 'T.VAB'):
         if not (UP / f).exists():
             print(f'FAIL demo file missing: {UP / f}')
@@ -195,6 +203,26 @@ def main():
             time.sleep(1)
         else:
             check(False, 'C2: no layer checkboxes', f'count={nboxes}')
+
+        # C3: mode change WHILE PAUSED must re-render — resume must play the NEW
+        # engine's buffer, not the old one (audit round 1, MAJOR)
+        page.click('#btnPlay')            # pause
+        page.wait_for_function("() => !window.__state.player.playing", timeout=10000)
+        page.click('#modeHw')              # modern -> hw while paused
+        page.wait_for_function(
+            "() => !window.__state.rendering && window.__state.cache !== null && window.__state.cache.key.split('|')[0] === 'hw'",
+            timeout=150000)
+        paused_pos = ev("() => window.__state.player.positionSeconds")
+        check(paused_pos > 0.5, 'C3a: paused re-render kept the paused position', f'pos={paused_pos:.2f}')
+        page.click('#btnPlay')            # resume
+        page.wait_for_function("() => window.__state.player.playing", timeout=10000)
+        time.sleep(1.2)
+        resumed = ev("() => ({pos: window.__state.player.positionSeconds, mode: window.__state.mode,"
+                     " engine: window.__state.cache.key.split('|')[0],"
+                     " playing: window.__state.player.playing})")
+        check(resumed['playing'] and resumed['engine'] == 'hw' and resumed['pos'] > paused_pos,
+              'C3b: resume after paused mode switch plays the NEW engine', str(resumed))
+        page.click('#modeModern')         # back to modern for the remaining sections
 
         # ------------------------------------------------------------ D
         for _ in range(5):

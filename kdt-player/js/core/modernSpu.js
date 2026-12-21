@@ -3,51 +3,32 @@
 // PURPOSE: the Modern engine plays the SAME tracks through the SAME game
 // driver (libsd.js → libspu.js, verbatim ports) but replaces the PS1 SPU
 // rendering path with a modern float32 path:
-//   - whole-VAG ADPCM decode ONCE into a Float32 cache (same VERBATIM decode
-//     math as spu.js — the samples ARE the instrument's data, not a "PS1 path")
 //   - cubic Hermite interpolation (modern high-quality resampler) instead of
 //     the SPU gauss table
 //   - float32 mixing and volume application (no int16 product truncation,
 //     no clamp16 saturation of the mix bus)
-//   - NO PS1 reverb network, NO noise generator (dormant in BGM anyway),
-//     no endx side effects beyond parity bookkeeping
+//   - NO PS1 reverb network, no endx side effects beyond parity bookkeeping
 // Everything that is TIMING or SEMANTICS is kept VERBATIM from spu.js (itself
-// verbatim from swanstation): ADSR envelopes (shared classes), counter walk,
-// block-boundary handling, loop/repeat-address rules, key status, register API.
+// verbatim from swanstation) — including the per-voice ADPCM decode: each
+// voice decodes blocks as it plays (so loop iterations re-decode with the
+// hardware's cross-iteration ADPCM history), exactly like the SPU. A one-
+// block LOOKAHEAD window (decoded with a copy of the same history the SPU
+// would use at the boundary) provides the cubic +1/+2 taps near block ends.
 // See the "VERBATIM" markers; each block names its spu.js counterpart.
 //
-// Output: Float32Array interleaved L/R at 44100 Hz (SPU emits Int16; takeOutput
-// here returns Float32 — the players/exports convert).
+// Output: Float32Array interleaved L/R at 44100 Hz, in int16 scale (±32768);
+// the full-track renderer normalizes to ±1 (x/32768).
 
 import {
   Voice, VolumeSweep, KEYSTATUS, ADSRPhase,
   FILTER_TABLE_POS, FILTER_TABLE_NEG, clamp16,
-  ADPCM_SAMPLES_PER_BLOCK as BLOCK_SAMPLES, // 28
 } from './spu.js';
 
 export const MODERN_SPU_RAM_SIZE = 0x80000;
 const RAM_MASK = MODERN_SPU_RAM_SIZE - 1;
 const NUM_VOICES = 24;
-
-// ---------------------------------------------------------------------------
-// VAG decode cache
-// ---------------------------------------------------------------------------
-// Decodes a whole VAG starting at `startUnits` (SPU address units of 8 bytes;
-// blocks are 16 bytes = 2 units) into a contiguous Float32Array, walking the
-// same ADPCM math as spu.js SPU._decodeBlock (which itself is verbatim
-// swanstation DecodeBlock): filter table, shift>12→9, clamp16 history.
-// Stops AFTER the first block whose header flags & 0x01 (loop/end marker) —
-// that block is included, exactly like the SPU playing through it.
-class VagEntry {
-  constructor(start, samples, flags) {
-    this.start = start;          // SPU address units (even)
-    this.samples = samples;      // Float32Array(nBlocks * 28)
-    this.flags = flags;          // Uint8Array(nBlocks)
-    this.nBlocks = flags.length;
-  }
-  blockIndex(addrUnits) { return (addrUnits - this.start) >> 1; }
-  sampleAt(i) { return i < 0 || i >= this.samples.length ? 0 : this.samples[i]; }
-}
+const BLOCK_SAMPLES = 28;           // spu.js NUM_SAMPLES_PER_ADPCM_BLOCK
+const WINDOW = 3 + BLOCK_SAMPLES;   // spu.js current_block_samples layout
 
 export class ModernSpu {
   constructor() {
@@ -55,6 +36,7 @@ export class ModernSpu {
     // interface parity with SPU (reverb is NOT processed in the modern path —
     // these exist so Libspu/libsd can set them exactly as before)
     this.cnt_reverb_master_enable = 0;
+    this.cnt_irq9_enable = 0;       // parity with spu.js (never set by the driver)
     this.reverb_on_register = 0;
     this.reverb_regs = { vLOUT: 0, vROUT: 0, mBASE: 0, rev: new Uint16Array(32) };
     this.reverb_base_address = 0;
@@ -74,133 +56,150 @@ export class ModernSpu {
     this.voices = Array.from({ length: NUM_VOICES }, () => new Voice());
     this.sim_time = 0;
     this.samples_emitted = 0;
-    // output (Float32 interleaved L,R)
+    // output (Float32 interleaved L,R, int16 scale)
     this.out = null;
     this.out_len = 0;
     this._out_cap = 0;
-    // VAG caches
-    this._vagCache = new Map();      // startUnits -> VagEntry
-    this._vag = new Array(NUM_VOICES).fill(null);      // active entry per voice
+    // per-voice one-block lookahead (cubic +1/+2 taps near block ends);
+    // decoded with the same history the SPU will use at the boundary.
+    this._next = Array.from({ length: NUM_VOICES }, () => new Int16Array(BLOCK_SAMPLES));
+    this._nextValid = new Uint8Array(NUM_VOICES);
   }
 
-  // ---- RAM (parity with SPU: writeRam clears the decode cache) ----
+  // ---- RAM ----
   writeRam(addr, data) {
     const n = data.length;
     for (let i = 0; i < n; i++) this.ram[(addr + i) & RAM_MASK] = data[i];
-    this._vagCache.clear();
-    for (let i = 0; i < NUM_VOICES; i++) this._vag[i] = null;
   }
 
-  _cacheFor(startUnits) {
-    const key = startUnits & 0xFFFE;
-    let e = this._vagCache.get(key);
-    if (!e) { e = this._decodeVag(key); this._vagCache.set(key, e); }
-    return e;
-  }
-
-  /** Decode one whole VAG. VERBATIM decode math (spu.js SPU._decodeBlock /
-   *  swanstation DecodeBlock); block walk mirrors SPU voice playback: blocks
-   *  are 16 bytes at `units*8`, history carries across blocks, stop after the
-   *  first flags&0x01 block (end block included). */
-  _decodeVag(startUnits) {
-    const blocks = [];       // per-block Float32Array(28)
-    const flags = [];
-    let last0 = 0, last1 = 0;
-    let addr = startUnits & 0xFFFE;
-    for (;;) {
-      const byteAddr = (addr * 8) & RAM_MASK;
-      const sf = this.ram[byteAddr];
-      const blockFlags = this.ram[(byteAddr + 1) & RAM_MASK];
-      let shift = sf & 0x0F;
-      if (shift > 12) shift = 9;                       // VERBATIM spu.js
-      const fi = (sf >> 4) & 0x07;
-      const filterIndex = fi > 4 ? 4 : fi;             // VERBATIM spu.js
-      const filter_pos = FILTER_TABLE_POS[filterIndex];
-      const filter_neg = FILTER_TABLE_NEG[filterIndex];
-      const out = new Float32Array(BLOCK_SAMPLES);
-      const dataBase = (byteAddr + 2) & RAM_MASK;
-      for (let i = 0; i < BLOCK_SAMPLES; i++) {
-        const dataByte = this.ram[(dataBase + ((i / 2) | 0)) & RAM_MASK];
-        const nib = (dataByte >> ((i % 2) * 4)) & 0x0F;
-        let sample = (((nib << 12) << 16) >> 16) >> shift;   // s16(nibble<<12) >> shift
-        sample += (last0 * filter_pos) >> 6;
-        sample += (last1 * filter_neg) >> 6;
-        last1 = last0;
-        last0 = clamp16(sample) | 0;
-        out[i] = last0;
-      }
-      blocks.push(out);
-      flags.push(blockFlags);
-      if (blockFlags & 0x01) break;                    // end block (included)
-      addr = (addr + 2) & 0xFFFF;
-      if (blocks.length >= 0x8000) break;              // safety: RAM exhausted
+  _readBlock(address, block) {
+    // VERBATIM spu.js SPU._readAdpcmBlock (16-byte block at `units*8`, RAM wrap)
+    let ram_address = (address * 8) & RAM_MASK;
+    if (ram_address + 16 <= MODERN_SPU_RAM_SIZE) {
+      block.shift_filter = this.ram[ram_address];
+      block.flags = this.ram[ram_address + 1];
+      for (let i = 0; i < 14; i++) block.data[i] = this.ram[ram_address + 2 + i];
+      return;
     }
-    const total = blocks.length * BLOCK_SAMPLES;
-    const samples = new Float32Array(total);
-    for (let b = 0; b < blocks.length; b++) samples.set(blocks[b], b * BLOCK_SAMPLES);
-    return new VagEntry(startUnits & 0xFFFE, samples, Uint8Array.from(flags));
+    block.shift_filter = this.ram[ram_address]; ram_address = (ram_address + 1) & RAM_MASK;
+    block.flags = this.ram[ram_address]; ram_address = (ram_address + 1) & RAM_MASK;
+    for (let i = 0; i < 14; i++) { block.data[i] = this.ram[ram_address]; ram_address = (ram_address + 1) & RAM_MASK; }
   }
 
-  // ---- cubic Hermite interpolation at fractional position ----
-  // Position P (samples from VAG start) = blockIndex*28 + sIdx + frac, where
-  // sIdx = (counter_bits>>12)&0x1F and frac = ((counter_bits>>4)&0xFF)/256 —
-  // the same counter_bits the SPU walks (VERBATIM step math below).
-  // Taps: x[P-1], x[P], x[P+1], x[P+2] (zero-padded outside the VAG — for the
-  // final end-block samples this differs from the SPU gauss window by design:
-  // the modern path reads a contiguous decoded stream, not a per-block window).
-  _cubicAt(entry, P) {
-    const i = Math.floor(P);
-    const t = P - i;
-    const xm1 = entry.sampleAt(i - 1);
-    const x0 = entry.sampleAt(i);
-    const x1 = entry.sampleAt(i + 1);
-    const x2 = entry.sampleAt(i + 2);
-    const c1 = 0.5 * (x1 - xm1);
-    const c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
-    const c3 = 1.5 * (x0 - x1) + 0.5 * (x2 - xm1);
-    return ((c3 * t + c2) * t + c1) * t + x0;
+  _decodeBlockCurrent(v, block) {
+    // VERBATIM spu.js SPU._decodeBlock: guard rotation, shift>12→9, filter
+    // clamp 4, filter tables, nibble sign-extend, clamp16 history; writes
+    // v.current_block_samples[0..30], v.adpcm_last_samples, v.current_block_flags.
+    v.current_block_samples[2] = v.current_block_samples[WINDOW - 1];
+    v.current_block_samples[1] = v.current_block_samples[WINDOW - 2];
+    v.current_block_samples[0] = v.current_block_samples[WINDOW - 3];
+
+    let shift = block.shift_filter & 0x0F;
+    if (shift > 12) shift = 9;
+    let filterIndex = (block.shift_filter >> 4) & 0x07;
+    if (filterIndex > 4) filterIndex = 4;
+    const filter_pos = FILTER_TABLE_POS[filterIndex];
+    const filter_neg = FILTER_TABLE_NEG[filterIndex];
+    let last0 = v.adpcm_last_samples[0], last1 = v.adpcm_last_samples[1];
+
+    for (let i = 0; i < BLOCK_SAMPLES; i++) {
+      const nib = (block.data[(i / 2) | 0] >> ((i % 2) * 4)) & 0x0F;
+      let sample = (((nib << 12) << 16) >> 16) >> shift;  // s16(nibble<<12) >> shift
+      sample += (last0 * filter_pos) >> 6;
+      sample += (last1 * filter_neg) >> 6;
+      last1 = last0;
+      last0 = clamp16(sample) | 0;
+      v.current_block_samples[3 + i] = last0;
+    }
+    v.adpcm_last_samples[0] = last0;
+    v.adpcm_last_samples[1] = last1;
+    v.current_block_flags = block.flags;
+  }
+
+  _decodeLookahead(v, blockAddr, out28) {
+    // Pure decode of the NEXT block into out28 using a COPY of the voice's
+    // current history — exactly the decode the SPU performs when the counter
+    // reaches that block (same math as _decodeBlockCurrent, no state commit).
+    const block = this._blockScratch;
+    this._readBlock(blockAddr, block);
+    let shift = block.shift_filter & 0x0F;
+    if (shift > 12) shift = 9;
+    let filterIndex = (block.shift_filter >> 4) & 0x07;
+    if (filterIndex > 4) filterIndex = 4;
+    const filter_pos = FILTER_TABLE_POS[filterIndex];
+    const filter_neg = FILTER_TABLE_NEG[filterIndex];
+    let last0 = v.adpcm_last_samples[0], last1 = v.adpcm_last_samples[1];
+    for (let i = 0; i < BLOCK_SAMPLES; i++) {
+      const nib = (block.data[(i / 2) | 0] >> ((i % 2) * 4)) & 0x0F;
+      let sample = (((nib << 12) << 16) >> 16) >> shift;
+      sample += (last0 * filter_pos) >> 6;
+      sample += (last1 * filter_neg) >> 6;
+      last1 = last0;
+      last0 = clamp16(sample) | 0;
+      out28[i] = last0;
+    }
+    return block.flags;
+  }
+
+  get _blockScratch() {
+    if (!this.__blk) this.__blk = { shift_filter: 0, flags: 0, data: new Uint8Array(14) };
+    return this.__blk;
   }
 
   // ---- per-sample voice path (float mirror of spu.js SPU._sampleVoice) ----
   _sampleVoice(vi, res) {
     const v = this.voices[vi];
-    if (v.adsr_phase === ADSRPhase.Off) {              // VERBATIM gate
+    if (v.adsr_phase === ADSRPhase.Off && !this.cnt_irq9_enable) {   // VERBATIM gate
       v.last_volume = 0;
+      this._nextValid[vi] = 0;
       res.left = 0; res.right = 0;
       return;
     }
 
-    let entry = this._vag[vi];
-    if (!v.has_samples) {                             // entering a block
-      if (!entry || entry.blockIndex(v.current_address) < 0 ||
-          entry.blockIndex(v.current_address) >= entry.nBlocks) {
-        // defensive re-bind (repeat address outside the current VAG; not used
-        // by real SH VABs, which loop within one VAG)
-        entry = this._cacheFor(v.current_address & 0xFFFE);
-        this._vag[vi] = entry;
-      }
-      const bi = entry.blockIndex(v.current_address);
-      v.current_block_flags = entry.flags[bi];
-      if ((v.current_block_flags & 0x04) && !v.ignore_loop_address)   // VERBATIM
+    if (!v.has_samples) {                        // entering a block: VERBATIM
+      const blk = this.__blk2 || (this.__blk2 = { shift_filter: 0, flags: 0, data: new Uint8Array(14) });
+      this._readBlock(v.current_address, blk);
+      this._decodeBlockCurrent(v, blk);
+      if ((v.current_block_flags & 0x04) && !v.ignore_loop_address)
         v.reg_repeat_address = v.current_address;
       v.has_samples = 1;
+      // lookahead for the cubic +1/+2 taps: the next block in walk order
+      // (loop jumps replace it on the next entry, like hardware)
+      this._nextValid[vi] = 0;
+    }
+    if (!this._nextValid[vi]) {
+      this._decodeLookahead(v, (v.current_address + 2) & 0xFFFF, this._next[vi]);
+      this._nextValid[vi] = 1;
     }
 
     let volume = 0;
-    if (v.reg_adsr_volume !== 0) {                    // VERBATIM gating
+    if (v.reg_adsr_volume !== 0) {              // VERBATIM gating
       let sample;
       if ((this.noise_mode_register >> vi) & 1) {     // dormant (never enabled)
         sample = (this.noise_level << 16) >> 16;
       } else {
-        const entry2 = this._vag[vi];
-        const bi = entry2.blockIndex(v.current_address);
+        // cubic Hermite at P = sIdx + frac (in-block), taps from the decoded
+        // window [3+sIdx-1 .. 3+sIdx+2]; +1/+2 cross into the lookahead for
+        // sIdx 26/27 (the SPU gauss window never crosses blocks; the modern
+        // path reads ahead with the SAME history hardware would use).
         const sIdx = (v.counter_bits >> 12) & 0x1F;
         const frac = ((v.counter_bits >> 4) & 0xFF) / 256;
-        sample = this._cubicAt(entry2, bi * BLOCK_SAMPLES + sIdx + frac);
+        const w = v.current_block_samples;
+        const nxt = this._next[vi];
+        // taps = samples (sIdx-1..sIdx+2) of the contiguous timeline; +1/+2
+        // cross into the lookahead block only at sIdx 27 / 26+27
+        const xm1 = w[2 + sIdx];
+        const x0 = w[3 + sIdx];
+        const x1 = sIdx < 27 ? w[4 + sIdx] : nxt[0];
+        const x2 = sIdx < 26 ? w[5 + sIdx] : nxt[sIdx - 26];
+        const c1 = 0.5 * (x1 - xm1);
+        const c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
+        const c3 = 1.5 * (x0 - x1) + 0.5 * (x2 - xm1);
+        sample = ((c3 * frac + c2) * frac + c1) * frac + x0;
       }
-      volume = sample * (v.reg_adsr_volume / 32768);  // float applyVolume(>>15)
+      volume = sample * ((v.reg_adsr_volume << 16 >> 16) / 32768);  // float applyVolume(>>15), s16
     }
-    v.last_volume = volume;
+    v.last_volume = volume < -0x8000 ? -0x8000 : (volume > 0x7FFF ? 0x7FFF : Math.round(volume));  // int16 like hardware (dormant PM path)
 
     if (v.adsr_phase !== ADSRPhase.Off) v.tickADSR(); // VERBATIM (shared Voice)
 
@@ -225,6 +224,7 @@ export class ModernSpu {
       v.has_samples = 0;
       v.is_first_block = 0;
       v.current_address = (v.current_address + 2) & 0xFFFF;
+      this._nextValid[vi] = 0;
       if (v.current_block_flags & 0x01) {             // loop_end
         this.endx_register |= (1 << vi);
         v.current_address = v.reg_repeat_address & 0xFFFE;
@@ -248,7 +248,7 @@ export class ModernSpu {
       leftSum += res.left;
       rightSum += res.right;
     }
-    // main volume (float; game sets 0x3F80 → 0.9961)
+    // main volume (float; the game writes 0x3F80 → sweep level 0x7F00 → 0.9922)
     res.left = leftSum * (this.main_volume_left.current_level / 32768);
     res.right = rightSum * (this.main_volume_right.current_level / 32768);
     this.main_volume_left.tick();
@@ -271,13 +271,11 @@ export class ModernSpu {
         let key_off = this.key_off_register; this.key_off_register = 0;
         let key_on = this.key_on_register; this.key_on_register = 0;
         for (let vi = 0; vi < NUM_VOICES; vi++) {
-          if (key_off & 1) this.voices[vi].keyOff();
+          if (key_off & 1) { this.voices[vi].keyOff(); this._nextValid[vi] = 0; }
           if (key_on & 1) {
             this.endx_register &= ~(1 << vi);
             this.voices[vi].keyOn();
-            // modern: bind the VAG cache entry at the same moment the SPU
-            // would start decoding (reg_start_address snapshot)
-            this._vag[vi] = this._cacheFor(this.voices[vi].reg_start_address & 0xFFFE);
+            this._nextValid[vi] = 0;
           }
           key_off >>= 1; key_on >>= 1;
         }

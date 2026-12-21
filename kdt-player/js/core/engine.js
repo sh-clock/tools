@@ -180,7 +180,6 @@ export class KdtEngine {
     while (this.nextTickTime() <= endTime && this.playing) {
       this.tick();
     }
-    this.spu.sim_time = Math.max(this.spu.sim_time, Math.min(endTime, this.spu.sim_time));
     if (this.spu.sim_time < endTime) this.spu.sim_time = endTime;
     this.spu.advanceTo(endTime);
     const ev = this._events;
@@ -207,16 +206,6 @@ export class KdtEngine {
       if (!this.playing) break;
     }
     return this.spu.releaseOutput();
-  }
-
-  /** Create a fresh engine loaded with the same data (deterministic replay:
-   *  used for pause/resume/seek — replaying from 0 is bit-identical). */
-  restart(layerConfig) {
-    const eng = new this.constructor();
-    eng.layerConfig = layerConfig || this.layerConfig;
-    eng.load(this._kdtBytes, this._vabBytes);
-    eng.play();
-    return eng;
   }
 
   /** Current sequencer tempo (for UI). */

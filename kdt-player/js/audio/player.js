@@ -27,8 +27,11 @@ export class BufferPlayer {
     this.onended = null;       // natural end (buffer played out)
   }
 
-  /** Load a rendered track ({pcm Float32Array interleaved, sampleRate}). */
+  /** Load a rendered track ({pcm Float32Array interleaved, sampleRate}).
+   *  No-op when the same pcm object is already loaded (the AudioBuffer is
+   *  kept — avoids re-copying a 40-200 MB buffer on every replay/seek). */
   load(rendered) {
+    if (this.pcm === rendered.pcm && this.buffer) return;
     this._stopSource();
     this.playing = false;
     this.pcm = rendered.pcm;

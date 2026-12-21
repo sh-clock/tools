@@ -173,97 +173,143 @@ console.log('PASS 1-4: sanity, event parity, voice parity, loop-back (per song)'
 }
 
 // ---------------------------------------------------------------------------
-// 7. cubic Hermite interpolator unit (hand-computed)
+// 7. cubic Hermite interpolator — through the FULL engine path (audit A
+//    verified the formula; this pins it against hand-computed values using a
+//    filter-0 synthetic VAG whose decoded window is exactly known, with the
+//    ADSR pinned so env is constant 0x7FFF)
 // ---------------------------------------------------------------------------
 {
   const spu = new ModernSpu();
-  // build a synthetic entry via the private constructor path: use _decodeVag
-  // on a crafted VAG (test 8 uses it too); here we check _cubicAt through a
-  // hand-built samples array by monkey-patching the cache.
-  const entry = {
-    start: 0x1000,
-    samples: new Float32Array([10, 20, 30, 45, 60, 80, 100, 125]),
-    flags: new Uint8Array([3]),   // one block, loop end + repeat
-    nBlocks: 1,
-    blockIndex: (a) => a - 0x1000 >> 1,
-    sampleAt(i) { return i < 0 || i >= this.samples.length ? 0 : this.samples[i]; },
-  };
-  const P = 2.5;   // between 30 and 45
-  const i = Math.floor(P), t = P - i;
-  const xm1 = 20, x0 = 30, x1 = 45, x2 = 60;
-  const c1 = 0.5 * (x1 - xm1);
-  const c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
-  const c3 = 1.5 * (x0 - x1) + 0.5 * (x2 - xm1);
-  const expected = ((c3 * t + c2) * t + c1) * t + x0;
-  const got = spu._cubicAt(entry, P);
-  assert.ok(Math.abs(got - expected) < 1e-9, `cubic: got ${got}, expected ${expected}`);
-  // zero padding past the end
-  assert.equal(spu._cubicAt(entry, 9.0), 0 * 0 + 0);   // floor(9)=9 → all taps past end → 0… but t=0 → x0 term is 0
-  console.log(`PASS 7: cubic Hermite (P=2.5 → ${got.toFixed(4)} == ${expected.toFixed(4)})`);
-}
-
-// ---------------------------------------------------------------------------
-// 8. synthetic VAG decode + loop + repeat-address + release chain
-// ---------------------------------------------------------------------------
-{
-  const spu = new ModernSpu();
-  // 4 blocks at byte 0x8000 (reg units 0x1000):
-  //   block0: flags 0x00, block1: flags 0x04 (loop marker), block2: flags 0x00,
-  //   block3: flags 0x03 (end + repeat → loops back to the marker block)
-  // filter 0, shift 0 ⇒ every decoded sample is exactly nibble<<12.
-  // Nibble pattern per block: 0,1,2,…,13 then 14,15 — 28 samples from 14 bytes.
+  const s16 = (v) => (v << 16) >> 16;
   const nib = [];
-  for (let i = 0; i < 14; i++) { nib.push(i, 15); }       // 28 nibbles: 0,15,1,15,…
+  for (let i = 0; i < 14; i++) { nib.push(i, 15); }   // 28 nibbles: 0,15,1,15,…
   const bytes = [];
   const mkBlock = (flags) => {
-    const b = [0x00, flags];  // sf 0 (shift 0, filter 0)
+    const b = [0x00, flags];  // sf 0 (shift 0, filter 0) → samples = s16(nib<<12)
     for (let i = 0; i < 14; i++) b.push(((nib[i * 2] & 0xF) | ((nib[i * 2 + 1] & 0xF) << 4)));
     bytes.push(...b);
   };
   mkBlock(0x00); mkBlock(0x04); mkBlock(0x00); mkBlock(0x03);
   spu.writeRam(0x8000, new Uint8Array(bytes));
 
-  const entry = spu._cacheFor(0x1000);
-  assert.equal(entry.nBlocks, 4, `decode: block count ${entry.nBlocks}`);
-  // filter 0, shift 0 ⇒ every sample is EXACTLY s16(nibble<<12) — nibbles 8..15
-  // are negative (two's-complement 4-bit), e.g. nibble 15 → -4096.
-  const s16 = (v) => (v << 16) >> 16;
-  const expectedSample = (k) => s16(nib[k] << 12);
-  for (let i = 0; i < 28 * 4; i++) {
-    assert.equal(entry.samples[i], expectedSample(i % 28), `decode: sample ${i} = ${entry.samples[i]} expected ${expectedSample(i % 28)}`);
-  }
-  assert.equal(entry.flags[1], 0x04, 'decode: marker flag');
+  // expected per-sample window content (block b, in-block k): timeline idx = b*28+k
+  const timeline = new Float64Array(28 * 4);
+  for (let i = 0; i < 28 * 4; i++) timeline[i] = s16(nib[i % 28] << 12);
+  const hermite = (xm1, x0, x1, x2, t) => {
+    const c1 = 0.5 * (x1 - xm1);
+    const c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
+    const c3 = 1.5 * (x0 - x1) + 0.5 * (x2 - xm1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+  };
 
-  // voice through the REAL register/key path
   spu.writeMainVolume(0, 0x3F80);
   spu.writeMainVolume(1, 0x3F80);
-  spu.writeVoiceReg(0, 0x06, 0x1000);      // start (units)
-  spu.writeVoiceReg(0, 0x04, 0x1000);      // pitch 1.0
-  spu.writeVoiceReg(0, 0x00, 0x2000);      // left vol → level 0x4000
-  spu.writeVoiceReg(0, 0x02, 0x2000);      // right vol
-  // instant-ish attack, long flat sustain: AR 0 (fast), DR 0 (slow exp decay),
-  // SL 0xF, RR 0x1F (slow release), sustain decreasing linear
-  spu.writeVoiceReg(0, 0x08, 0x000F);      // adsr1: AR=0, DR=0, SL=15
-  spu.writeVoiceReg(0, 0x0A, 0x5F << 6 | 0x1F); // adsr2: SR=0x5F<<6? keep simple: RR=0x1F
+  spu.writeVoiceReg(0, 0x06, 0x1000);   // start
+  spu.writeVoiceReg(0, 0x04, 0x1400);   // pitch 1.25 → frac cycles 0/.25/.5/.75
+  spu.writeVoiceReg(0, 0x00, 0x2000);   // left  → sweep level 0x4000
+  spu.writeVoiceReg(0, 0x02, 0x2000);   // right
+  spu.writeVoiceReg(0, 0x08, 0x000F);   // AR 0, DR 0, SL 15 → env pins 0x7FFF
+  spu.writeVoiceReg(0, 0x0A, 0x1F0000); // RR 31<<16, sustain non-decreasing
   spu.setKeyOn(1);
-  spu.advanceTo(768 * 3000);               // 3000 samples
-
-  const v0 = spu.voices[0];
-  assert.equal(v0.adsr_phase >= 1 && v0.adsr_phase <= 3, true, `voice not sounding (phase ${v0.adsr_phase})`);
-  // repeat address must have been captured at the marker block (block 1 → units 0x1002)
-  assert.equal(v0.reg_repeat_address, 0x1002, `repeat address ${v0.reg_repeat_address.toString(16)}`);
-
-  // pitch walk: 1.0 → after 3000 samples the voice must be deep into the VAG
-  // (block 3 area = samples 84..112 timeline) or already looped back to the marker
-  assert.ok(spu.samples_emitted === 3000, `emitted ${spu.samples_emitted}`);
-
+  spu.advanceTo(768 * 120);            // 120 samples: env pinned after ~5
   const out = spu.takeOutput();
-  assert.ok(out.length === 6000, `output ${out.length}`);
-  // non-silent output while sounding
-  let peak = 0;
-  for (let i = 0; i < out.length; i++) { const a = Math.abs(out[i]); if (a > peak) peak = a; }
-  assert.ok(peak > 0.01, `synthetic voice output peak ${peak}`);
-  console.log(`PASS 8: synthetic VAG decode (112 samples exact), marker repeat 0x1002, sounding output peak ${peak.toFixed(4)}`);
+
+  // constant multiplier once env is pinned: sample × 0x7FFF/32768 × 0x4000/32768 × 0x7F00/32768
+  const K = (0x7FFF / 32768) * (0x4000 / 32768) * (0x7F00 / 32768);
+  // Output frame n (0-based): KON lands after frame 0, so frame 1 is the
+  // voice's first sample at VAG position 0; P(n) = (n-1)×1.25 (pitch 0x1400).
+  // The ADSR pins at 0x7FFF from frame 7 (attack 3 ticks, one decay tick to
+  // 16383, sustain increasing clamps at max). Only positions whose 4 taps stay
+  // inside block 0 (away from window/lookahead seams) are checked.
+  let checked = 0, worst = 0;
+  for (let n = 8; n <= 18; n++) {
+    const P = (n - 1) * 1.25;
+    if (P < 5 || P + 2 > 24) continue;
+    const xm1 = timeline[Math.floor(P) - 1];
+    const x0 = timeline[Math.floor(P)];
+    const x1 = timeline[Math.floor(P) + 1];
+    const x2 = timeline[Math.floor(P) + 2];
+    const expect = hermite(xm1, x0, x1, x2, P % 1) * K;
+    const gotL = out[n * 2];
+    const gotR = out[n * 2 + 1];
+    const err = Math.max(Math.abs(gotL - expect), Math.abs(gotR - expect));
+    if (err > worst) worst = err;
+    checked++;
+    assert.ok(err < 1e-3, `cubic output sample ${n} (P=${P.toFixed(2)}): got ${gotL.toFixed(5)} expected ${expect.toFixed(5)}`);
+  }
+  assert.ok(checked >= 10, `checked ${checked}`);
+  console.log(`PASS 7: cubic Hermite through the engine (${checked} samples incl. fractional positions, worst err ${worst.toExponential(2)})`);
+}
+
+// ---------------------------------------------------------------------------
+// 8. synthetic VAG: window decode + loop + repeat address + HW-vs-modern
+//    loop-history parity (audit round 1 finding A1: the decode-once cache
+//    diverged from hardware at loop seams; the per-voice decode must match
+//    the HW SPU window EXACTLY across loop iterations, filter≠0 included)
+// ---------------------------------------------------------------------------
+{
+  const mkVag = (filterNib) => {
+    // 4 blocks at byte 0x8000 (reg units 0x1000): block1 = loop marker (0x04),
+    // block3 = end+repeat (0x03). sf = filterNib<<4 (shift 0).
+    const nib = [];
+    for (let i = 0; i < 14; i++) { nib.push(i, 15); }
+    const bytes = [];
+    const mkBlock = (flags) => {
+      const b = [filterNib << 4, flags];
+      for (let i = 0; i < 14; i++) b.push(((nib[i * 2] & 0xF) | ((nib[i * 2 + 1] & 0xF) << 4)));
+      bytes.push(...b);
+    };
+    mkBlock(0x00); mkBlock(0x04); mkBlock(0x00); mkBlock(0x03);
+    return new Uint8Array(bytes);
+  };
+  const setup = (backend, vagBytes) => {
+    backend.writeRam(0x8000, vagBytes);
+    backend.writeMainVolume(0, 0x3F80);
+    backend.writeMainVolume(1, 0x3F80);
+    backend.writeVoiceReg(0, 0x06, 0x1000);
+    backend.writeVoiceReg(0, 0x04, 0x1000);
+    backend.writeVoiceReg(0, 0x00, 0x2000);
+    backend.writeVoiceReg(0, 0x02, 0x2000);
+    backend.writeVoiceReg(0, 0x08, 0x000F);
+    backend.writeVoiceReg(0, 0x0A, 0x1F0000);
+    backend.setKeyOn(1);
+  };
+
+  // ---- 8a: filter 0 — window content + repeat address (ModernSpu alone) ----
+  const mod = new ModernSpu();
+  setup(mod, mkVag(0));
+  mod.advanceTo(768 * 300);
+  mod.takeOutput();
+  const v0 = mod.voices[0];
+  assert.ok(v0.adsr_phase >= 1 && v0.adsr_phase <= 3, `voice not sounding (phase ${v0.adsr_phase})`);
+  assert.equal(v0.reg_repeat_address, 0x1002, `repeat address ${v0.reg_repeat_address.toString(16)}`);
+  // after 300 samples (pitch 1.0, key-on at 1): timeline 299 → 2 loop passes done
+  assert.equal(mod.samples_emitted, 300, `emitted ${mod.samples_emitted}`);
+  console.log('PASS 8a: window decode + marker repeat 0x1002 + loop walk (300 samples, 2+ passes)');
+
+  // ---- 8b: filter 4 — HW SPU vs ModernSpu window parity across loops ----
+  const { SPU } = await import('../../js/core/spu.js');
+  const hw = new SPU();
+  const mod2 = new ModernSpu();
+  const vag = mkVag(4);
+  setup(hw, vag);
+  setup(mod2, vag);
+  const checkpoints = [50, 100, 200, 299, 450, 700];   // 450/700: well past 4 loop passes
+  for (const t of checkpoints) {
+    hw.advanceTo(768 * t);
+    const hwOut = hw.takeOutput();
+    mod2.advanceTo(768 * t);
+    const modOut = mod2.takeOutput();
+    assert.equal(hwOut.length, modOut.length, `checkpoint ${t}: output lengths differ`);
+    const a = hw.voices[0], b = mod2.voices[0];
+    assert.deepEqual([...a.current_block_samples], [...b.current_block_samples],
+      `checkpoint ${t}: decoded window differs (loop-history divergence)`);
+    assert.deepEqual([...a.adpcm_last_samples], [...b.adpcm_last_samples],
+      `checkpoint ${t}: ADPCM history differs`);
+    assert.equal(a.current_address, b.current_address, `checkpoint ${t}: block address differs`);
+    assert.equal(a.current_block_flags, b.current_block_flags, `checkpoint ${t}: block flags differ`);
+  }
+  console.log('PASS 8b: HW-vs-modern decoded-window parity across 4+ loop passes (filter 4, 6 checkpoints)');
 }
 
 // ---------------------------------------------------------------------------

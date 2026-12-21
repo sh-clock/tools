@@ -13,6 +13,14 @@ verified **sample-for-sample identical** to the compiled game driver for the ent
 soundtrack — see `tests/harness/` to reproduce the proof, and `../WORKLOG.md` for the
 full accuracy analysis.
 
+**Modern mode plays the same tracks through the same driver, with a modern
+synthesis path** (from scratch, no third-party synth): the identical
+`libsd`/`libspu` sequencing (same events, timings, ADSR envelopes, volumes, pans —
+proven by exact event-stream and 30 Hz voice-register parity tests), but rendered
+in float32: verbatim per-voice ADPCM decode, cubic Hermite interpolation, float
+mixing, and no console effects (no PS1 reverb network, no gauss table, no int16
+saturation).
+
 No game assets are included — bring your own extracted `.KDT` + `.VAB` files
 (extract them from your disc's `SILENT.`/`HILL.` containers with e.g.
 [silentassets](https://github.com/Vatuu/silent-hill-decomp/tree/master/tools/silentassets);
@@ -20,58 +28,66 @@ pairs share a name: `C.KDT` + `C.VAB`).
 
 ## Features
 
-- **Drag & drop** `.KDT` + `.VAB` pairs (split `.VH`+`.VB` banks are concatenated automatically)
-- **Two engines**
-  - *Hardware* — the byte-identical PS1 path (default)
-  - *Modern* — same sequencer, events, envelopes, pans and mix, rendered through the
-    WebAudio graph (AudioBufferSource + gain envelopes + stereo panners + convolution
-    reverb + LFO vibrato/pitch-bend)
-- **Live visualization** — piano roll with note spans, 24 SPU voice meters with
-  ADSR envelopes, spectrum analyzer, per-channel program/volume strips
-- **Playlist** — reorder by drag, prev/next, loop, keyboard (Space, Shift+←/→)
-- **Layer mixer** — the game fades BGM layers in/out depending on the player's
-  location; songs store their channel volumes as zero and the game's layer engine
-  raises them. The 16 channel sliders emulate that engine (default: all layers on).
-  *Authored mode* plays exactly what the file contains instead.
-- **Export** (all client-side, no uploads):
-  - `.mid` — SMF type 1, driver-exact timing (`game` mode) or the intended tempo
-  - `.sf2` — SoundFont 2 with SPU-exact ADPCM-decoded samples, loop points,
-    key ranges and ADSR envelopes
-  - `.wav` / `.flac` (levels 0-8) / `.mp3` (96-320 kbps) — rendered through the
-    hardware engine (byte-identical samples), 16/24-bit for WAV
+- **Drag & drop** `.KDT` + `.VAB` pairs — one playlist track per pair (split
+  `.VH`+`.VB` banks are concatenated automatically)
+- **Two engines** — *Hardware* (byte-identical PS1 path) and *Modern* (same
+  driver, float32 synthesis, no console effects)
+- **Full-track playback**: every playback is a deterministic offline render of
+  the whole song (until its first loop-back or end, plus the release tail),
+  cached and streamed — so **seeking and scrubbing are instant and exact**, in
+  both engines
+- **Playlist** — click to play, next/prev, shuffle, repeat (off / all / one),
+  drag-reorder, remove
+- **Game BGM layers** — per-song channel→layer map from the game code, togglable
+  live (playing or paused); *Raw volumes* mode plays the file's own volume data
+- **Live visualization** — piano roll of the whole song from authoritative event
+  timestamps, 24 voice meters from real engine snapshots, spectrum analyzer
+- **Exports** — `.mid` (game or intended timing), `.sf2` (the VAB as a
+  SoundFont), and rendered audio: `.wav` / `.flac` / `.mp3` with quality
+  settings; **Full track** (default) or the first N seconds
 
-## Accuracy notes
-
-- Sequencer: RCNT2 interrupt @ 577.8704 Hz (7328 counter ticks at sysclk/8),
-  envelope/LFO tick every 12 interrupts (48.156 Hz) — exactly as the retail game
-  (it never registers the vblank path; verified in the decomp sources).
-- Voice allocation, pan/volume integer chains, pitch (PitchTbl), vibrato/tremolo/
-  random LFOs, portamento, NRPN ADSR edits, pedal, KDT loop markers — all ported
-  line-by-line from the driver with matching integer semantics.
-- SPU: ADPCM decode (filter tables, shift clamps), gaussian interpolation, ADSR
-  (the exact rate table), volume registers, reverb (the game's ROOM preset, work
-  area at 0x7D940, depth 20), main volume 0x3F80, KON/KOFF write timing — ported
-  from swanstation with DuckStation's batching semantics.
-- BGM chain: sequence volume 39 (the game's 40×127/128), VAB loaded at SPU
-  address 0x58F50, layer volumes applied ~17 ms after start like the game's
-  frame loop does.
-
-## Development
+## Layout
 
 ```
-js/core/    libsd port (sequencer), spu.js (SPU), libspu.js (PsyQ shim), engine.js
-js/audio/   realtime players (HW streaming, modern WebAudio synth)
-js/export/  midi/sf2/wav/flac/mp3 encoders
-js/viz/     canvas visualizations
-tests/node/ test suites (run: node tests/node/<name>.test.mjs)
-tests/harness/  the C golden-reference harness (see its README)
+js/core/    engines + game driver ports
+  engine.js       KdtEngine base; HwEngine (SPU) + ModernEngine (ModernSpu)
+  spu.js          PS1 SPU emulation (verbatim swanstation port; byte-identical)
+  modernSpu.js    modern float32 backend: same Voice/ADSR/decode, cubic taps
+  libsd.js        Konami sequencer (verbatim silent-hill-decomp port)
+  libspu.js       PsyQ libspu shim (verbatim)
+  layers.js       game BGM layer model (verbatim from sd_dat.c/song_control.c)
+  fulltrack.js    full-track renderer: loop-back/end detection + release tail,
+                  30 Hz voice snapshots, event collection, cancellation
+  constants.js    PsyQ/libsd constants + game BGM constants
+  tables.js       PitchTbl / random_tbl / gauss table (verbatim)
+js/audio/
+  player.js       BufferPlayer — streams the pre-rendered track (instant seek)
+js/viz/
+  visualizer.js   piano roll (event timestamps) + voice meters (snapshots)
+                 + spectrum
+js/export/  midi/sf2/wav/flac/mp3 exporters
+tests/
+  harness/        C reference harness + goldens (the byte-identity proof)
+  node/           golden comparison, modern-engine parity tests, corpus stress,
+                  exporter suites
+  browser/        Playwright E2E (drop→one track, play/seek/pause/next/prev,
+                  mode/layer switches mid-play, rapid-next supersede,
+                  full-track export, zero page errors)
+fonts/      Heebo (SIL OFL 1.1 — see OFL-Heebo.txt)
 ```
 
-`tests/node/compare.js --all` runs the byte-identity check against goldens produced
-by the C harness (the real game driver code).
+## Testing
 
-## License
+```
+node tests/node/compare.js --all          # 40/40 golden byte-identity (HW)
+node tests/node/modernEngine.test.mjs     # modern parity + full-track pipeline
+node tests/node/stress_corpus.test.mjs    # every game song, both engines
+bash tests/browser/rapid-next.sh          # Playwright E2E (real page, real clicks)
+```
 
-GPL-3.0 (matching the upstream projects this ports from). The FLAC/MP3 encoders and
-their licenses are documented in their files; `lamejs` is vendored under LGPL-3.0
-(see `js/vendor/lame.min.js` header and `js/export/mp3Export.README.md`).
+The accuracy contract between the two engines (what *Modern* must reproduce
+exactly): the note event stream, per-voice ADSR/pitch registers (30 Hz
+snapshots), loop-back instants, and the decoded ADPCM windows — all asserted
+in `tests/node/modernEngine.test.mjs`. The sanctioned differences are only:
+cubic vs gauss interpolation, float vs int16 mix arithmetic, and the absence
+of the PS1 reverb network / noise / saturation.

@@ -24,7 +24,12 @@ const SND = CANDIDATES.find(existsSync);
 if (!SND) { console.error('no corpus found; tried: ' + CANDIDATES.join(' , ')); process.exit(1); }
 const files = readdirSync(SND);
 const kdts = files.filter(f => f.toUpperCase().endsWith('.KDT')).sort();
+const from = (process.env.KDT_CORPUS_FROM || '').toUpperCase();
 const vabs = new Set(files.filter(f => f.toUpperCase().endsWith('.VAB')).map(f => f.replace(/\.[^.]+$/, '').toUpperCase()));
+if (from) {
+  // chunked execution (sandbox tool calls cap at 10 min): skip songs before `from`
+  while (kdts.length && kdts[0].replace(/\.[^.]+$/, '').toUpperCase() <= from) kdts.shift();
+}
 
 let pass = 0, fail = 0;
 const failures = [];

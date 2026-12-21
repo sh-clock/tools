@@ -31,8 +31,10 @@ const state = {
   authored: false,    // raw authored playback (no layer overrides)
   currentSet: 0,
   cache: null,        // {key, rendered} — the single kept render
+  _render: null,      // in-flight render {key, gen, signal, promise}
   gen: 0,             // generation counter (async supersede guard)
   rendering: false,
+  renderingGen: 0,
   ctx: null,
   player: null,
   raf: 0,
@@ -158,7 +160,9 @@ function addFiles(files) {
     }
     if (added) {
       renderPlaylist();
-      toast(added > 1 ? `Added ${added} tracks` : 'Added 1 track');
+      toast(added > 1
+        ? `Added ${added} tracks${skipped ? ' · ' + skipped + ' skipped' : ''}`
+        : 'Added 1 track');
       if (state.current < 0) select(0);
     }
     if (skipped && !added) toast('Need a .KDT + .VAB pair', 'bad');
@@ -240,8 +244,10 @@ function ensureAudio() {
     state.player.onended = () => {
       if (state.repeat === 'one') { playFrom(0); return; }
       if (state.repeat === 'all') { next(true); return; }
-      if (state.current < state.playlist.length - 1) next(true);
-      else { updateTransport(); renderPlaylist(); }
+      if (state.current < state.playlist.length - 1) { next(true); return; }
+      cancelRaf();
+      updateTransport();
+      renderPlaylist();
     };
     viz.attachAnalyser(state.player.analyser);
   }
@@ -259,60 +265,103 @@ function renderKey() {
   return `${state.mode}|${state.authored ? 1 : 0}|${state.layerMask}|${t.id}`;
 }
 
-/** Per-row render progress text (kept out of the DOM rebuild loop). */
-function setRowStatus(i, text) {
-  const row = $(`#playlist .track[data-id="${state.playlist[i]?.id}"]`);
+/** Per-row render progress text, looked up by track ID (survives reorders). */
+function setRowStatus(id, text) {
+  const row = $(`#playlist .track[data-id="${id}"]`);
   if (!row) return;
   const meta = row.querySelector('.tmeta');
   if (meta) meta.textContent = text;
 }
 
+/** Cancel any in-flight render (supersede / stop). */
+function cancelInFlightRender() {
+  if (state._render) {
+    state._render.signal.cancelled = true;
+    state._render = null;
+  }
+}
+
 /** Render the current track fully (deterministic); caches the result.
- *  Supersede-safe: a newer playFrom (gen++) makes this render's result a
- *  no-op; the `rendering` flag belongs to the latest generation only. */
+ *
+ *  Single-flight: at most one render runs at a time. Same-key requests while
+ *  the matching render is in flight AWAIT it (dedup — export during playback
+ *  render reuses it). A newer generation CANCELS the in-flight render at its
+ *  next step boundary and starts fresh; the cancelled promise rejects with
+ *  RenderCancelled, which callers treat as a silent no-op. */
 async function ensureRendered(label = '') {
   const t = state.playlist[state.current];
   if (!t) throw new Error('no track');
   const key = renderKey();
   if (state.cache && state.cache.key === key) return state.cache.rendered;
+
+  // dedup: same key, not cancelled, still the current generation
+  const infl = state._render;
+  if (infl && infl.key === key && !infl.signal.cancelled && infl.gen === state.gen) {
+    const r = await infl.promise;   // may throw RenderCancelled if superseded later
+    if (state.cache && state.cache.key === key) return r; // completed by the owner
+    return r;                        // owner finished but was superseded after — value is valid for this key
+  }
+
+  // supersede: cancel whatever is in flight, start a fresh render
+  cancelInFlightRender();
   const gen = state.gen;
   state.rendering = true;
   state.renderingGen = gen;
   updateTransport();
   const i = state.current;
+  const trackId = t.id;
   setStatus(`${label}rendering…`);
-  setRowStatus(i, '…');
-  const rendered = await renderFullTrack({
-    kdt: t.kdt, vab: t.vab,
-    layerConfig: currentLayerConfig(),
-    mode: state.mode,
-    onProgress: (p) => {
-      if (state.gen !== gen) return;
-      setRowStatus(i, p.phase === 'tail' ? 'tail…' : fmtTime(p.seconds));
-      setStatus(`${label}${p.phase === 'tail' ? 'release tail…' : 'rendering ' + fmtTime(p.seconds)}`);
-    },
-    onYield: () => new Promise(r => setTimeout(r, 0)),
-  });
+  setRowStatus(trackId, '…');
+  const signal = { cancelled: false };
+  const promise = (async () => {
+    return await renderFullTrack({
+      kdt: t.kdt, vab: t.vab,
+      layerConfig: currentLayerConfig(),
+      mode: state.mode,
+      signal,
+      onProgress: (p) => {
+        if (state.gen !== gen) return;
+        setRowStatus(trackId, p.phase === 'tail' ? 'tail…' : fmtTime(p.seconds));
+        setStatus(`${label}${p.phase === 'tail' ? 'release tail…' : 'rendering ' + fmtTime(p.seconds)}`);
+      },
+      onYield: () => new Promise(r => setTimeout(r, 0)),
+    });
+  })();
+  state._render = { key, gen, signal, promise };
+
+  let rendered;
+  try {
+    rendered = await promise;
+  } catch (e) {
+    if (state._render && state._render.promise === promise) state._render = null;
+    if (e && e.message === 'render cancelled') {
+      if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
+      throw e;                       // callers treat as a silent no-op
+    }
+    throw e;
+  }
+  if (state._render && state._render.promise === promise) state._render = null;
   if (state.gen !== gen) {
-    // superseded: the latest generation owns the `rendering` flag; if it is
-    // still us (e.g. a plain stop), clear it
-    if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
+    // superseded by a newer generation; if nothing newer owns the flag, clear it
+    if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
     return rendered;
   }
   state.cache = { key, rendered };
   t.duration = rendered.duration;
-  setRowStatus(i, fmtTime(rendered.duration));
+  setRowStatus(trackId, fmtTime(rendered.duration));
   if (state.renderingGen === gen) state.rendering = false;
+  setStatus('ready');
   updateTransport();
   return rendered;
 }
 
 /** Play the current track from `sec`. Safe to call while another render is
- *  in flight — the newer call supersedes (gen counter). */
+ *  in flight — the newer call supersedes (gen counter, cancel + restart). */
 async function playFrom(sec) {
   if (state.current < 0) return;
   ensureAudio();
   const gen = ++state.gen;
+  cancelInFlightRender();
   stopSourcesOnly();
   try {
     const rendered = await ensureRendered();
@@ -332,6 +381,7 @@ async function playFrom(sec) {
     renderPlaylist();
     startRaf();
   } catch (e) {
+    if (e && e.message === 'render cancelled') return;   // superseded — silent
     console.error(e);
     toast('Playback failed: ' + (e && e.message ? e.message : e), 'bad');
     if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
@@ -342,11 +392,18 @@ function stopSourcesOnly() {
   if (state.player) state.player.stop();
 }
 
+function cancelRaf() {
+  cancelAnimationFrame(state.raf);
+  state.raf = 0;
+}
+
 function stopPlayback() {
   state.gen++;
+  cancelInFlightRender();
   if (state.player) state.player.stop();
   state.rendering = false;   // a stopped session unsticks the UI immediately
-  cancelAnimationFrame(state.raf);
+  setStatus('ready');
+  cancelRaf();
   updateTransport();
   renderPlaylist();
 }
@@ -412,6 +469,7 @@ function togglePlayPause() {
   if (state.rendering) return;
   if (state.player && state.player.playing) {
     state.player.pause();
+    cancelRaf();
     updateTransport();
     renderPlaylist();
     return;
@@ -488,15 +546,55 @@ function buildLayerPanel() {
   });
 }
 
-/** Layer/authored/mode changes re-render (deterministic replay) and continue
- *  from the current position when something is loaded. */
+/** Layer/authored/mode changes re-render (deterministic replay) and restore
+ *  the same position — playing resumes, paused stays paused at that position.
+ *  (The old code took the `select()` branch when paused and never re-rendered,
+ *  so resume streamed the OLD settings' buffer — audit round 1, MAJOR.) */
 function rerenderIfLoaded() {
   if (!state.player || !state.player.buffer) return;
-  const pos = state.player.positionSeconds;
+  const t = state.playlist[state.current];
+  if (!t) return;
+  const pos = Math.max(0, Math.min(state.player.positionSeconds, t.duration || state.player.duration));
   const wasPlaying = state.player.playing;
   state.cache = null;              // force a fresh render with the new settings
-  if (wasPlaying) playFrom(Math.min(pos, state.playlist[state.current].duration || 0));
-  else { select(state.current); }
+  if (wasPlaying) {
+    playFrom(pos);
+  } else {
+    // paused: re-render in the background; re-load at the paused position
+    // (togglePlayPause is blocked while rendering, so no resume mid-render)
+    playFromPaused(pos);
+  }
+}
+
+async function playFromPaused(pos) {
+  if (state.current < 0) return;
+  ensureAudio();
+  const gen = ++state.gen;
+  cancelInFlightRender();
+  try {
+    const rendered = await ensureRendered();
+    if (state.gen !== gen) return;
+    if (vizSong !== rendered) {
+      viz.setSong(rendered);
+      vizSong = rendered;
+    }
+    state.player.load(rendered);
+    state.player.setVolume(state.volume);
+    state.player.seek(pos);         // stores the paused position; no playback
+    $('#seek').disabled = false;
+    $('#seek').value = Math.round(Math.min(1, pos / rendered.duration) * 1000);
+    $('#timeNow').textContent = fmtTime(pos);
+    $('#timeTotal').textContent = fmtTime(rendered.duration);
+    setStatus('ready');
+    updateTransport();
+    renderPlaylist();
+    viz.render(pos);
+  } catch (e) {
+    if (e && e.message === 'render cancelled') return;
+    console.error(e);
+    toast('Re-render failed: ' + (e && e.message ? e.message : e), 'bad');
+    if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
+  }
 }
 
 // ---------------------------------------------------------------- exports
@@ -546,6 +644,7 @@ async function doExport() {
     download(bytes, `${t.name}.${ext}`, mime);
     setStatus(`exported ${t.name}.${ext} (${(bytes.length / 1024).toFixed(0)} KB, ${fmtTime(secs)}, ${state.mode})`);
   } catch (e) {
+    if (e && e.message === 'render cancelled') { setStatus('export cancelled'); return; }
     console.error(e);
     toast('Export failed: ' + e.message, 'bad');
     setStatus('export failed');
@@ -555,22 +654,19 @@ async function doExport() {
 function updateQualityOptions() {
   const fmt = $('#expFormat').value;
   const q = $('#expQuality');
-  const t = $('#expTempoMode');
   const audio = fmt === 'wav' || fmt === 'flac' || fmt === 'mp3';
   $('#expScope').parentElement.style.display = audio ? '' : 'none';
   $('#expDurWrap').hidden = !(audio && $('#expScope').value === 'first');
+  $('#qualityWrap').style.display = audio ? '' : 'none';
+  $('#expTempoWrap').style.display = fmt === 'mid' ? '' : 'none';
   if (fmt === 'wav') {
     q.innerHTML = '<option value="16">16-bit</option><option value="24">24-bit</option>';
-    t.hidden = true;
   } else if (fmt === 'flac') {
     q.innerHTML = Array.from({ length: 9 }, (_, i) => `<option value="${i}" ${i === 5 ? 'selected' : ''}>Level ${i}</option>`).join('');
-    t.hidden = true;
   } else if (fmt === 'mp3') {
     q.innerHTML = [96, 128, 160, 192, 256, 320].map(b => `<option value="${b}" ${b === 192 ? 'selected' : ''}>${b} kbps</option>`).join('');
-    t.hidden = true;
   } else {
     q.innerHTML = '';
-    t.hidden = fmt !== 'mid';
   }
 }
 
@@ -578,7 +674,7 @@ function updateQualityOptions() {
 window.addEventListener('DOMContentLoaded', () => {
   viz = new Visualizer($('#vizRoll'), $('#vizVoices'), $('#vizSpec'));
   window.__viz = viz;
-  window.addEventListener('resize', () => viz.resize());
+  window.addEventListener('resize', () => { viz.resize(); viz.render(state.player ? state.player.positionSeconds : 0); });
 
   const dz = $('#dropzone');
   ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('over'); }));
@@ -586,7 +682,13 @@ window.addEventListener('DOMContentLoaded', () => {
   // NOTE: no drop handler here — the single window-level handler below is the
   // ONLY add path (the dropzone click still opens the browser).
   dz.addEventListener('click', () => $('#fileInput').click());
-  dz.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') $('#fileInput').click(); });
+  dz.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();   // keep the global Space handler out of it
+      $('#fileInput').click();
+    }
+  });
   $('#fileInput').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
 
   // whole-window drop: the single drop path for files (playlist reordering uses
@@ -598,7 +700,6 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   $('#btnPlay').addEventListener('click', togglePlayPause);
-  $('#btnStop')?.addEventListener('click', () => stopPlayback());
   $('#btnPrev').addEventListener('click', prev);
   $('#btnNext').addEventListener('click', () => next(false));
 
@@ -648,7 +749,12 @@ window.addEventListener('DOMContentLoaded', () => {
   $('#btnExport').addEventListener('click', doExport);
 
   document.addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    // let focused native controls handle their own keys (buttons activate on
+    // Space, the dropzone handles its own Enter/Space) — only bare-document
+    // keys drive the player here.
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+    if (e.target && e.target.closest && e.target.closest('#dropzone')) return;
     if (e.code === 'Space') { e.preventDefault(); togglePlayPause(); }
     if (e.code === 'ArrowRight' && !e.shiftKey && state.player && state.player.buffer)
       state.player.seek(Math.min(state.player.duration, state.player.positionSeconds + 5));
@@ -660,5 +766,6 @@ window.addEventListener('DOMContentLoaded', () => {
 
   renderPlaylist();
   updateTransport();
+  viz.render(0);   // paint the empty-state hints before the first play
   setStatus('ready — drop KDT + VAB files');
 });

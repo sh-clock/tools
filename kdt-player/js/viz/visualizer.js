@@ -124,6 +124,7 @@ export class Visualizer {
   }
 
   _buildRollBitmap() {
+    if (!this.spans.length) return;   // keep the empty-state hint (bitmap stays null)
     const c = this.roll;
     const dpr = window.devicePixelRatio || 1;
     const W = c._w, H = c._h;
@@ -134,8 +135,6 @@ export class Visualizer {
     const octx = off.getContext('2d');
     octx.scale(dpr, dpr);
     this._rollBitmap = off;
-
-    if (!this.spans.length) return;
     // note range from data
     let lo = 127, hi = 0;
     for (const s of this.spans) { if (s.note < lo) lo = s.note; if (s.note > hi) hi = s.note; }

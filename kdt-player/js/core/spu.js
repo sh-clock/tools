@@ -40,8 +40,6 @@ function applyVolume(sample, volume) { return (sample * volume) >> 15; }
 // Exported for js/core/modernSpu.js (the modern float-path engine reuses the
 // VERBATIM ADSR/decode machinery — additive exports only, zero behavior change).
 export { clamp16 };
-export const ADPCM_SAMPLES_PER_BLOCK = NUM_SAMPLES_PER_ADPCM_BLOCK;
-export const ADPCM_GUARD_SAMPLES = NUM_SAMPLES_FROM_LAST_ADPCM_BLOCK;
 export { FILTER_TABLE_POS, FILTER_TABLE_NEG };
 
 // ---- ADSR table (VERBATIM from swanstation ComputeADSRTableEntries) ----
@@ -225,7 +223,7 @@ function getNextADSRPhase(phase) {
   }
   return ADSRPhase.Off;
 }
-export { getNextADSRPhase, VolumeEnvelope, VolumeSweep };
+export { VolumeSweep }; // shared with js/core/modernSpu.js (main-volume sweeps)
 
 // ---- Noise (VERBATIM from swanstation UpdateNoise, Dr Hell waveform via pcsx-r) ----
 const NOISE_WAVE_ADD = new Uint8Array([

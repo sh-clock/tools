@@ -90,10 +90,12 @@
         <label id="expDurWrap" hidden>Seconds
           <input type="number" id="expDur" value="60" min="1" max="600" step="1">
         </label>
-        <select id="expTempoMode" hidden>
-          <option value="game">game timing</option>
-          <option value="intended">intended timing</option>
-        </select>
+        <label id="expTempoWrap" hidden>Timing
+          <select id="expTempoMode">
+            <option value="game">game timing</option>
+            <option value="intended">intended timing</option>
+          </select>
+        </label>
         <button id="btnExport" class="primary">Export</button>
         <div id="exportStatus" class="expstatus">ready</div>
       </div>
