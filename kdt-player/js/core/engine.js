@@ -34,6 +34,9 @@ export class HwEngine {
     this.libsd.onNoteOn = (vo, note, chan, volL, volR) => {
       this._events.push({ t: 'on', vo, note, chan: chan & 0xF, vel: 0, volL, volR });
     };
+    this.libsd.onKeyOff = (chan, note) => {
+      this._events.push({ t: 'off', chan, note });
+    };
     this.libsd.onMidiInfo = (type, ch, val) => {
       this._events.push({ t: 'cc', type, ch: ch & 0xF, val });
     };
@@ -146,9 +149,10 @@ export class HwEngine {
 
   /** Create a fresh engine loaded with the same data (deterministic replay:
    * used for pause/resume/seek — replaying from 0 is bit-identical). */
-  restart() {
+  restart(layerVolumes) {
     const eng = new HwEngine();
-    eng.layerVolumes = this.layerVolumes ? Uint8Array.from(this.layerVolumes) : null;
+    const lv = layerVolumes || this.layerVolumes;
+    eng.layerVolumes = lv ? Uint8Array.from(lv) : null;
     eng.load(this._kdtBytes, this._vabBytes);
     eng.play();
     return eng;

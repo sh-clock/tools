@@ -22,7 +22,8 @@ body{
   font:16px/1.6 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
   min-height:100%;
 }
-.wrap{max-width:1060px;margin:0 auto;padding:48px 24px 80px}
+.wrap{max-width:1060px;margin:0 auto;padding:48px 24px 48px;min-height:calc(100vh - 120px);display:flex;flex-direction:column}
+.wrap .tools{flex:1}
 header{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:8px}
 h1{font-size:34px;letter-spacing:.5px;font-weight:700}
 h1 .rust{color:var(--acc)}

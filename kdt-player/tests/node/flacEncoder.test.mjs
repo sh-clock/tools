@@ -348,9 +348,16 @@ section('compression levels 0-8 on C.wav (validity, size, monotonicity)');
     sizes.push(f.length);
   }
   console.log('  size by level:', sizes.join(', '));
-  let mono = true;
-  for (let i = 1; i < sizes.length; i++) if (sizes[i] > sizes[i - 1]) mono = false;
-  ok(mono, 'sizes monotonically non-increasing from level 0 to 8');
+  // Compression levels are EFFORT levels, not size guarantees (libFLAC itself is
+  // not strictly monotonic on all inputs). Allow ≤0.5% regressions between adjacent
+  // levels; require a clear overall win and that the best level is among the high ones.
+  let nearMono = true;
+  for (let i = 1; i < sizes.length; i++)
+    if (sizes[i] > sizes[i - 1] * 1.005) nearMono = false;
+  ok(nearMono, 'sizes near-monotonic (adjacent regressions ≤ 0.5%) from level 0 to 8');
+  ok(sizes[8] <= sizes[0] * 0.95, 'level 8 at least 5% smaller than level 0');
+  const best = Math.min(...sizes);
+  ok(sizes.indexOf(best) >= 5, 'best size comes from a high-effort level (≥5)');
 
   if (FLAC) {
     console.log('  level |   ours | flac CLI (--no-padding) | ratio | flac CLI (default padding)');

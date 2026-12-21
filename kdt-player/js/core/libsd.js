@@ -114,13 +114,17 @@ class VAB_H {
 
 class Seqhdr {
   constructor(bytes) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset);
-    this.form_0 = [bytes[0], bytes[1], bytes[2], bytes[3]];
-    this.size_4 = dv.getUint32(4, true);
-    this.tb_8 = dv.getUint32(8, true);
-    this.tracks_C = dv.getUint32(12, true);
+    // Bounds-clamped reads: the retail driver reads the game's fixed buffer with
+    // whatever bytes lie beyond the file (undefined on hardware). We read zeros —
+    // deterministic and safe for truncated/corrupt files.
+    const rd16 = (o) => o + 1 < bytes.length ? (bytes[o] | (bytes[o + 1] << 8)) : 0;
+    const rd32 = (o) => (rd16(o) | (rd16(o + 2) << 16)) >>> 0;
+    this.form_0 = [bytes[0] || 0, bytes[1] || 0, bytes[2] || 0, bytes[3] || 0];
+    this.size_4 = rd32(4);
+    this.tb_8 = rd32(8);
+    this.tracks_C = rd32(12);
     this.tr_size_10 = new Array(32);
-    for (let i = 0; i < 32; i++) this.tr_size_10[i] = dv.getUint16(16 + i * 2, true);
+    for (let i = 0; i < 32; i++) this.tr_size_10[i] = rd16(16 + i * 2);
   }
 }
 
@@ -242,6 +246,7 @@ export class Libsd {
 
     // debug/event hooks (game nullsubs)
     this.onNoteOn = null;   // (voice, note, chan, volL, volR)
+    this.onKeyOff = null;   // (chan, note)
     this.onMidiInfo = null; // (type, chan, value)
     this.onAutoKeyOff = null;
   }
@@ -1414,8 +1419,8 @@ export class Libsd {
       r_vol = (pan * (l_vol * scale)) >> 7;
     }
 
-    p.l_vol_C = (l_vol * (p.velo_1A & 0x7F)) >> 7;
-    p.r_vol_E = (r_vol * (p.velo_1A & 0x7F)) >> 7;
+    p.l_vol_C = u16((l_vol * (p.velo_1A & 0x7F)) >> 7);
+    p.r_vol_E = u16((r_vol * (p.velo_1A & 0x7F)) >> 7);
 
     if (mp.vol_mode_11 >= 0x40) {
       p.l_vol_C = (p.l_vol_C * p.l_vol_C) >> 14;
@@ -1785,14 +1790,14 @@ export class Libsd {
             if (midi.before_note_13 < c1) {
               midi.porta_wk_30 = 1;
               midi.porta_limit_2E = (c1 - midi.before_note_13) << 7;
-              midi.porta_add_2C = Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28);
+              midi.porta_add_2C = s16(Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28));
             } else if (midi.before_note_13 === c1) {
               midi.porta_add_2C = 0;
               note = c1;
             } else {
               midi.porta_wk_30 = 0;
               midi.porta_limit_2E = (midi.before_note_13 - c1) << 7;
-              midi.porta_add_2C = Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28);
+              midi.porta_add_2C = s16(Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28));
             }
           } else {
             midi.porta_depth_2A = 0;
@@ -1804,14 +1809,14 @@ export class Libsd {
             if (midi.before_note_13 < c1) {
               midi.porta_wk_30 = 1;
               midi.porta_limit_2E = (c1 - midi.before_note_13) << 7;
-              midi.porta_add_2C = Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28);
+              midi.porta_add_2C = s16(Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28));
             } else if (midi.before_note_13 === c1) {
               midi.porta_add_2C = 0;
               note = c1;
             } else {
               midi.porta_wk_30 = 0;
               midi.porta_limit_2E = (midi.before_note_13 - c1) << 7;
-              midi.porta_add_2C = Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28);
+              midi.porta_add_2C = s16(Math.trunc((midi.porta_limit_2E * 4) / midi.porta_28));
             }
           } else {
             midi.porta_depth_2A = 0;
@@ -1916,8 +1921,8 @@ export class Libsd {
 
           this.volume_calc(this.smf_port[vo], this.smf_midi[chan]);
 
-          s_attr.volume.left = (port.l_vol_C * this.smf_song[chan >> 4].sd_seq_mvoll_50C) >> 7;
-          s_attr.volume.right = (port.r_vol_E * this.smf_song[chan >> 4].sd_seq_mvolr_50E) >> 7;
+          s_attr.volume.left = s16((port.l_vol_C * this.smf_song[chan >> 4].sd_seq_mvoll_50C) >> 7);
+          s_attr.volume.right = s16((port.r_vol_E * this.smf_song[chan >> 4].sd_seq_mvolr_50E) >> 7);
           if (midi.wide_flag_21 !== 0 || this.smf_song[chan >> 4].seq_wide_flag_534 !== 0) {
             s_attr.volume.right = -s_attr.volume.right;
           }
@@ -1967,6 +1972,7 @@ export class Libsd {
   }
 
   key_off(chan, c1, c2) {
+    if (this.onKeyOff) this.onKeyOff(chan & 0xF, c1);
     for (let vo = 0; vo < this.sd_reserved_voice; vo++) {
       if (chan === this.smf_port[vo].midi_ch_3 && c1 === this.smf_port[vo].note_6) {
         if (this.smf_port[vo].pedal_1B === 0) {
@@ -2016,8 +2022,8 @@ export class Libsd {
             else vp.adsr2 = u16(vp.adsr2 & 0xBFFF);
             break;
           case 13:
-            vp.adsr1 = vp.reserved[0];
-            vp.adsr2 = vp.reserved[1];
+            vp.adsr1 = u16(vp.reserved[0]);
+            vp.adsr2 = u16(vp.reserved[1]);
             break;
         }
       }
@@ -2041,8 +2047,8 @@ export class Libsd {
           else vp.adsr2 = u16(vp.adsr2 & 0xBFFF);
           break;
         case 13:
-          vp.adsr1 = vp.reserved[0];
-          vp.adsr2 = vp.reserved[1];
+          vp.adsr1 = u16(vp.reserved[0]);
+          vp.adsr2 = u16(vp.reserved[1]);
           return;
         case 23:
           p.before_note_13 = p.data_entry_27;
@@ -2138,7 +2144,7 @@ export class Libsd {
         break;
       case 0xF: p.wide_flag_21 = u8(c2); break;
       case 0x10: p.key_pan_22 = u16(c2); break;
-      case 0x14: p.vibhs_39 = u16(c2 << 1); break;
+      case 0x14: p.vibhs_39 = u8(c2 << 1); break;
       case 0x15: p.vibcad_3B = u8(c2); break;
       case 0x16:
         p.vibdm_3E = u16(c2 << 4);
@@ -2155,7 +2161,7 @@ export class Libsd {
           }
         }
         break;
-      case 0x19: p.trehs_51 = u16(c2 << 1); break;
+      case 0x19: p.trehs_51 = u8(c2 << 1); break;
       case 0x1A: p.trecad_53 = u8(c2); break;
       case 0x1B:
         p.tredm_4A = u16(c2 << 7);

@@ -24,6 +24,7 @@ export class RealtimeHwPlayer {
     this._timer = null;
     this.onended = null;
     this._pausePos = 0;
+    this._sources = new Set();
   }
 
   get isPlaying() { return this.playing; }
@@ -55,8 +56,9 @@ export class RealtimeHwPlayer {
   _feed(minChunks) {
     if (!this.playing) return;
     const buffered = this._framesQueued - ((this.ctx.currentTime - this._startTime) * 44100 + this._startFrameOffset);
-    const target = Math.max(this._framesQueued + minChunks * CHUNK_FRAMES,
-                            this._framesQueued + Math.ceil((0.45 * 44100 - buffered) / CHUNK_FRAMES) * CHUNK_FRAMES);
+    if (buffered > 0.50 * 44100) { this._checkEnded(); return; } // buffer full — idle
+    const target = this._framesQueued +
+      Math.max(minChunks, Math.ceil((0.45 * 44100 - buffered) / CHUNK_FRAMES)) * CHUNK_FRAMES;
     while (this._framesQueued < target) {
       const nextFrame = this._framesQueued + CHUNK_FRAMES;
       this.engine.advanceTo(Math.floor(nextFrame * MASTER_CLOCK / 44100));
@@ -73,6 +75,8 @@ export class RealtimeHwPlayer {
       src.buffer = buf;
       src.connect(this.masterGain);
       src.start(this._startTime + (this._framesQueued - this._startFrameOffset) / 44100);
+      src.onended = () => { this._sources.delete(src); };
+      this._sources.add(src);
       this._framesQueued += frames;
     }
     this._checkEnded();
@@ -94,6 +98,11 @@ export class RealtimeHwPlayer {
 
   _halt() {
     if (this._timer) { clearInterval(this._timer); this._timer = null; }
+    // stop everything already scheduled so pause/stop is immediate
+    if (this._sources) {
+      for (const s of this._sources) { try { s.stop(); } catch (e) {} }
+      this._sources.clear();
+    }
   }
 
   pause() {
@@ -103,10 +112,13 @@ export class RealtimeHwPlayer {
     this.playing = false;
   }
 
-  resume() {
-    if (this.playing || !this.engine || !this.engine.restart) return;
-    const engine = this.engine.restart(); // fresh deterministic instance (set by app)
+  /** Resume via deterministic replay. Returns the new engine (the app must
+   * re-sync its engine reference). `layerVolumes` seeds the fresh engine. */
+  resume(layerVolumes) {
+    if (this.playing || !this.engine || !this.engine.restart) return null;
+    const engine = this.engine.restart(layerVolumes);
     this.start(engine, this._pausePos);
+    return engine;
   }
 
   stop() {

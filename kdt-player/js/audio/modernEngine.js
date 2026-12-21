@@ -45,6 +45,7 @@ export class ModernVoice {
     const src = ctx.createBufferSource();
     src.buffer = sampleBuffer;
     src.playbackRate.value = Math.max(0.002, pitchReg / 4096);
+    if (sampleBuffer.loopEnd > 0) { src.loop = true; src.loopStart = sampleBuffer.loopStart; src.loopEnd = sampleBuffer.loopEnd; }
     src.connect(this.gain);
     this.source = src;
 
@@ -239,6 +240,8 @@ export class ModernEngine {
       writeRam() {}, setKeyOn() {}, setKeyOff() {}, writeVoiceReg() {}, readVoiceReg() { return 0; },
       writeMainVolume() {}, writeReverbReg() {}, setReverbWorkAreaBase() {},
       getKeyStatus: () => 0, // SPU_OFF — every voice looks free
+      reverb_regs: { vLOUT: 0, vROUT: 0, mBASE: 0, rev: new Uint16Array(32) },
+      cnt_reverb_master_enable: 0,
       reverb_on_register: 0,
       voices: Array.from({ length: 24 }, () => ({ adsr_phase: 0, reg_adsr_volume: 0 })),
       ram: new Uint8Array(0x80000),
@@ -468,6 +471,19 @@ export class ModernEngine {
   stop() {
     this.playing = false;
     for (const v of this.voices) v.stopNow();
+    if (this._advanceTimer) { clearInterval(this._advanceTimer); this._advanceTimer = null; }
+  }
+
+  /** Real pause: suspend the shared AudioContext — the clock freezes, so the
+   * sequencer stops advancing and scheduled audio halts; resume continues it. */
+  async pause() {
+    if (this.ctx.state === 'running') await this.ctx.suspend();
+  }
+  async unpause() {
+    if (this.ctx.state === 'suspended') await this.ctx.resume();
+  }
+  get positionSeconds() {
+    return Math.max(0, this.ctx.currentTime - this._t0);
   }
 
   get status() { return this.libsd ? this.libsd.SdGetSeqPlayStatus(this.slot) : 0; }

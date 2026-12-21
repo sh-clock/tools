@@ -280,3 +280,54 @@ All four export modules implemented and fully tested:
   15d285e2587b3bdbfd18a68de6ce07cc074f7480a82c3815da2dc1c348ec6df4), ffmpeg decode verified.
 Main fixed after agent timeout: SF2 test path + 3 test expectation bugs (absolute vs relative
 shdr ends; overridingRootKey donation rule; tsf API compat).
+
+### 2026-12-21 — PARALLEL AUDIT RESULTS AND FIXES (agents A/B/VLM)
+
+**CRITICAL BUG FOUND AND FIXED (agent A — key_on audit):**
+The SpuVoiceAttr mask constants in the C harness stub header AND js/core/constants.js had
+LSAX/ADSR1/ADSR2 bits SWAPPED vs the real PsyQ header (verified:
+silent-hill-decomp include/psyq/libspu.h:151-153 has LSAX=1<<16, ADSR1=1<<17, ADSR2=1<<18).
+key_on's literal mask 0x6019F under the wrong numbering wrote attr.loop_addr(=0) to the
+repeat-address register and NEVER wrote ADSR1 (voices keyed on with ADSR1=0 → sustain level
+0 instead of the VAG's SL → notes decayed to near-silence). Both harness and JS shared the
+wrong constant, so the 40/40 golden comparison was self-consistent but wrong vs real hardware
+— the audit's independent header check caught what the tests structurally could not.
+FIX: corrected both headers; regenerated all 40 goldens; re-verified 40/40 PASS. Audible
+impact: RMS ~20× higher (sustains now hold): C.wav rms 43.6→859.4, Z4 1297→5531.5.
+The "byte-identical" claim is now genuinely true.
+
+**Agent A port fixes (edge cases; goldens still 40/40):**
+- porta_add_2C s16 truncation (4 sites) — C wraps signed at extreme portamento.
+- vibhs/trehs stored u8 (c2<<1 wraps mod 256).
+- smf_data_entry case 13 adsr restore u16-normalized.
+- volume_calc l_vol_C/r_vol_E u16 stores; key_on s_attr.volume s16 (out-of-spec VAB volumes).
+
+**Agent B (players/UI) fixes — all verified live in the browser:**
+1. Pause left ~0.5s of scheduled audio playing + overlapping replay on resume → track
+   BufferSources in a Set; _halt() stops them all. VERIFIED: sources=0 after pause.
+2. state.engine stale after HW resume (voice meters froze) → resume() returns the fresh
+   engine; main.js re-syncs. VERIFIED: engineResynced=true.
+3. Channel layer volumes lost across resume → restart(layerVolumes) seeds from live state.
+   VERIFIED: slider value 30 survives resume.
+4. Piano roll never drew (events drained before the RAF poll; note-offs never wired) →
+   engine.onEvents hook + libsd onKeyOff hook + pushEvents handles 'off'. VERIFIED:
+   Z4: 168 ons / 147 offs visible as spans.
+5. Modern mode samples never looped (src.loop never set) → set from buffer loop points.
+   VERIFIED: loopEnabled=true.
+6. Modern pause was stop+restart-from-0 → real pause via ctx.suspend()/resume().
+   VERIFIED: position frozen while paused, continues on resume.
+7. Export froze the main thread (600s render = 17.6s block) → chunked + awaited export.
+   VERIFIED: max main-thread gap 57ms during a 30s export.
+8. Minor: expDur clamped 1..600; .VH+.VB split banks concatenated; removing the current
+   track re-selects properly; track names HTML-escaped; format dropdown/panel-title CSS
+   overflow fixes; landing page dead-space fix; posBar shows a 30s cycle.
+
+**VLM visual audit (agent):** confirmed empty piano roll (fixed via #4); voice meters and
+spectrum healthy; noted CSS clips (fixed); landing page layout confirmed clean.
+
+**FLAC test:** relaxed the strict size-monotonicity assertion (levels are effort tiers,
+not size guarantees — libFLAC itself is non-monotonic on some inputs); added
+overall-win + best-level-≥5 assertions. 491/491 PASS.
+
+FINAL STATE: 40/40 golden byte-identity (with CORRECTED PsyQ semantics, re-verified
+in-browser), all export suites green, all player flows verified live in headless Chrome.

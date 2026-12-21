@@ -31,9 +31,9 @@ export const SPU_VOICE_ADSR_DR = 1 << 12;
 export const SPU_VOICE_ADSR_SR = 1 << 13;
 export const SPU_VOICE_ADSR_RR = 1 << 14;
 export const SPU_VOICE_ADSR_SL = 1 << 15;
-export const SPU_VOICE_ADSR_ADSR1 = 1 << 16;
-export const SPU_VOICE_ADSR_ADSR2 = 1 << 17;
-export const SPU_VOICE_LSAX = 1 << 18;
+export const SPU_VOICE_LSAX = 1 << 16;
+export const SPU_VOICE_ADSR_ADSR1 = 1 << 17;
+export const SPU_VOICE_ADSR_ADSR2 = 1 << 18;
 
 export const SPU_ON = 1;
 export const SPU_OFF = 0;

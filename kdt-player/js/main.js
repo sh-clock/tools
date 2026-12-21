@@ -63,6 +63,7 @@ function download(bytes, name, mime = 'application/octet-stream') {
 }
 
 function baseName(n) { return n.replace(/\.[^.]+$/, ''); }
+function esc(s) { return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 // ---------------------------------------------------------------- playlist
 function addFiles(files) {
@@ -72,7 +73,18 @@ function addFiles(files) {
     if (upper.endsWith('.KDT')) kdts.push(f);
     else if (upper.endsWith('.VAB') || upper.endsWith('.VH') || upper.endsWith('.VB')) vabs.push(f);
   }
-  // pair by same base name first, then in order
+  // concatenate split banks (.VH header + .VB body with matching base names)
+  const vhs = vabs.filter(f => f.name.toUpperCase().endsWith('.VH'));
+  for (const vh of vhs) {
+    const base = baseName(vh.name).toUpperCase();
+    const vb = vabs.find(x => x !== vh && x.name.toUpperCase().endsWith('.VB') && baseName(x.name).toUpperCase() === base);
+    if (vb) {
+      vabs.splice(vabs.indexOf(vh), 1);
+      vabs.splice(vabs.indexOf(vb), 1);
+      vabs.push({ name: base + '.VAB', _concat: [vh, vb] });
+    }
+  }
+  // pair by same base name first; leftover KDTs/VABs pair in drop order
   const items = [];
   const usedVab = new Set();
   for (const k of kdts) {
@@ -81,20 +93,42 @@ function addFiles(files) {
     if (v) usedVab.add(v);
     items.push({ kdt: k, vab: v });
   }
-  for (const v of vabs) {
-    if (!usedVab.has(v) && !kdts.length) items.push({ kdt: null, vab: v });
+  const leftoverVabs = vabs.filter(x => !usedVab.has(x));
+  for (const item of items) {
+    if (!item.vab && leftoverVabs.length) item.vab = leftoverVabs.shift();
+  }
+  for (const v of leftoverVabs) {
+    if (!kdts.length) items.push({ kdt: null, vab: v });
   }
   let added = 0;
   (async () => {
     for (const it of items) {
       const kdtBytes = it.kdt ? new Uint8Array(await it.kdt.arrayBuffer()) : null;
-      const vabBytes = it.vab ? new Uint8Array(await it.vab.arrayBuffer()) : null;
+      let vabBytes = null;
+      if (it.vab) {
+        if (it.vab._concat) {
+          const a = new Uint8Array(await it.vab._concat[0].arrayBuffer());
+          const b = new Uint8Array(await it.vab._concat[1].arrayBuffer());
+          vabBytes = new Uint8Array(a.length + b.length);
+          vabBytes.set(a); vabBytes.set(b, a.length);
+        } else vabBytes = new Uint8Array(await it.vab.arrayBuffer());
+      }
       if (!kdtBytes && !vabBytes) continue;
       // validate
       if (kdtBytes) {
         const m = String.fromCharCode(kdtBytes[0], kdtBytes[1], kdtBytes[2], kdtBytes[3]);
         if (m !== 'KDT1' && m !== 'KDT ') {
           toast(`${it.kdt.name}: not a KDT file (magic "${m}")`, 'bad');
+          continue;
+        }
+        if (kdtBytes.length < 0x10) {
+          toast(`${it.kdt.name}: KDT file too small (${kdtBytes.length} bytes)`, 'bad');
+          continue;
+        }
+        const dvv = new DataView(kdtBytes.buffer, kdtBytes.byteOffset);
+        const tracks = dvv.getUint32(12, true);
+        if (tracks > 32) {
+          toast(`${it.kdt.name}: invalid track count ${tracks} (max 32)`, 'bad');
           continue;
         }
       }
@@ -126,7 +160,11 @@ function removeItem(id) {
   const i = state.playlist.findIndex(t => t.id === id);
   if (i < 0) return;
   state.playlist.splice(i, 1);
-  if (state.current === i) { stopPlayback(); state.current = state.playlist.length ? Math.min(i, state.playlist.length - 1) : -1; }
+  if (state.current === i) {
+    stopPlayback();
+    state.current = state.playlist.length ? Math.min(i, state.playlist.length - 1) : -1;
+    if (state.current >= 0) select(state.current);
+  }
   else if (state.current > i) state.current--;
   renderPlaylist();
 }
@@ -145,7 +183,7 @@ function renderPlaylist() {
     row.dataset.id = t.id;
     row.innerHTML = `
       <span class="tnum">${i + 1}</span>
-      <span class="tname" title="${t.name}.KDT + .VAB — ${t.info.tracks} tracks, tickdiv ${t.info.tickdiv}">${t.name}</span>
+      <span class="tname" title="${esc(t.name)}.KDT + .VAB — ${t.info.tracks} tracks, tickdiv ${t.info.tickdiv}">${esc(t.name)}</span>
       <span class="tmeta">${t.info.tracks}tr</span>
       <button class="tdel" title="remove">✕</button>`;
     row.addEventListener('click', (e) => {
@@ -190,6 +228,7 @@ function select(i) {
   $('#trackTitle').textContent = t.name;
   $('#trackMeta').textContent = `${t.info.magic} · ${t.info.tracks} tracks · tickdiv ${t.info.tickdiv} · ${(t.vab.length / 1024).toFixed(0)} KB VAB`;
   buildChannelStrip();
+  updateTransport();
 }
 
 function buildEngine() {
@@ -209,8 +248,10 @@ function play() {
   stopPlayback();
   const t = state.playlist[state.current];
 
+  try {
   if (state.mode === 'hw') {
     state.engine = buildEngine();
+    state.engine.onEvents = (evs) => viz.pushEvents(evs, state.player.positionSeconds);
     state.player.setVolume(state.volume);
     state.player.start(state.engine, 0);
     viz.attachAnalyser(state.player.analyser);
@@ -222,25 +263,38 @@ function play() {
     state.modern = mod;
     viz.attachAnalyser(mod.analyser);
     state._modAdvance = setInterval(() => {
+      if (!mod.playing) return;
       mod.advanceToCtx(ctx.currentTime + 0.25);
-      if (mod.status === 3) { clearInterval(state._modAdvance); }
+      if (mod.status === 3) { clearInterval(state._modAdvance); state._modAdvance = null; }
     }, 80);
   }
   state.playing = true;
   updateTransport();
   startRaf();
+  } catch (e) {
+    console.error(e);
+    toast('Playback failed: ' + (e && e.message ? e.message : e), 'bad');
+    stopPlayback();
+  }
 }
 
 function pause() {
   if (state.mode === 'hw' && state.player) state.player.pause();
-  if (state.mode === 'modern' && state.modern) state.modern.stop();
+  if (state.mode === 'modern' && state.modern) state.modern.pause();
   state.playing = false;
   updateTransport();
 }
 
 function resume() {
-  if (state.mode === 'hw' && state.player && state.player.engine) {
-    state.player.resume();
+  if (state.mode === 'hw' && state.player && state.player.engine && state.player._pausePos) {
+    const eng = state.player.resume(state.authoredMode ? null : Uint8Array.from(state.layerVolumes));
+    if (eng) {
+      eng.onEvents = (evs) => viz.pushEvents(evs, state.player.positionSeconds);
+      state.engine = eng; // re-sync: resume created a fresh engine
+    }
+    state.playing = true;
+  } else if (state.mode === 'modern' && state.modern && state.modern.playing) {
+    state.modern.unpause();
     state.playing = true;
   } else play();
   updateTransport();
@@ -249,7 +303,7 @@ function resume() {
 
 function stopPlayback() {
   if (state.player) state.player.stop();
-  if (state.modern) { state.modern.stop(); state.modern = null; }
+  if (state.modern) { state.modern.stop(); state.modern.pause(); state.modern = null; }
   if (state._modAdvance) { clearInterval(state._modAdvance); state._modAdvance = null; }
   state.playing = false;
   state.engine = null;
@@ -290,16 +344,14 @@ function startRaf() {
         if (ev.length) viz.pushEvents(ev, nowSec);
       }
     } else if (state.mode === 'modern' && state.modern) {
-      nowSec = state.audioCtx ? state.audioCtx.currentTime - 0 : 0;
-      if (state.modern) {
-        viz.voiceState = state.modern.voiceState();
-        viz.channelState = state.modern.channelState();
-      }
+      nowSec = state.modern.positionSeconds;
+      viz.voiceState = state.modern.voiceState();
+      viz.channelState = state.modern.channelState();
     }
     // note-off detection for piano roll: watch voice drops
     updateChannelsUI();
     $('#timeNow').textContent = fmtTime(nowSec);
-    $('#posBar').style.width = '100%';
+    $('#posBar').style.width = ((nowSec % 30) / 30 * 100).toFixed(1) + '%';
     viz.render(nowSec);
     state.raf = requestAnimationFrame(tick);
   };
@@ -354,7 +406,7 @@ async function doExport() {
   if (state.current < 0) { toast('Load a track first', 'bad'); return; }
   const t = state.playlist[state.current];
   const fmt = $('#expFormat').value;
-  const dur = parseFloat($('#expDur').value) || 30;
+  const dur = Math.max(1, Math.min(600, parseFloat($('#expDur').value) || 30));
   const quality = $('#expQuality').value;
   try {
     setStatus('exporting…');
@@ -368,12 +420,28 @@ async function doExport() {
       download(bytes, `${t.name}.sf2`, 'audio/soundfont');
       setStatus(`exported ${t.name}.sf2 (${(bytes.length / 1024).toFixed(0)} KB)`);
     } else {
-      // render through the HW engine (byte-identical), then encode
+      // render through the HW engine (byte-identical), then encode.
+      // Chunked + awaited so the UI stays responsive and progress paints.
       const eng = new HwEngine();
       eng.layerVolumes = state.authoredMode ? null : Uint8Array.from(state.layerVolumes);
       eng.load(t.kdt, t.vab);
       eng.play();
-      const pcm = eng.renderSeconds(dur, (p) => setStatus(`rendering… ${(p * 100).toFixed(0)}%`));
+      const endClock = Math.floor(dur * 33868800);
+      let clock = 0;
+      const chunks = [];
+      const CHUNK = Math.floor(33868800 / 2); // 0.5 s of audio per await
+      while (clock < endClock && eng.playing) {
+        clock = Math.min(clock + CHUNK, endClock);
+        eng.advanceTo(clock);
+        chunks.push(eng.spu.takeOutput());
+        setStatus(`rendering… ${((clock / endClock) * 100).toFixed(0)}%`);
+        await new Promise(r => setTimeout(r, 0));
+      }
+      let total = 0;
+      for (const c of chunks) total += c.length;
+      const pcm = new Int16Array(total);
+      let off = 0;
+      for (const c of chunks) { pcm.set(c, off); off += c.length; }
       let bytes, ext, mime;
       if (fmt === 'wav') {
         bytes = encodeWav(pcm, 44100, 2, parseInt(quality)); ext = 'wav'; mime = 'audio/wav';
@@ -423,8 +491,10 @@ function updateQualityOptions() {
 }
 
 // ---------------------------------------------------------------- init
+window.__state = state; // debug/introspection hook
 window.addEventListener('DOMContentLoaded', () => {
   viz = new Visualizer($('#vizRoll'), $('#vizVoices'), $('#vizSpec'));
+  window.__viz = viz;
   window.addEventListener('resize', () => viz.resize());
 
   const dz = $('#dropzone');

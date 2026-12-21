@@ -50,6 +50,8 @@ export class Visualizer {
       if (e.t === 'on') {
         this.noteEvents.push({ time: atSec, chan: e.chan, note: e.note, vel: e.volL + e.volR, on: true });
         this.activeNotes.push({ chan: e.chan, note: e.note });
+      } else if (e.t === 'off') {
+        this.noteEvents.push({ time: atSec, chan: e.chan, note: e.note, on: false });
       } else if (e.t === 'cc') {
         // could map info types; not drawn for now
       }
@@ -100,7 +102,7 @@ export class Visualizer {
 
     // notes: current time at 85% width
     const pxPerSec = (W * 0.85) / this.windowSec;
-    const t0 = nowSec - this.windowSec * 0.85;
+    const t0 = this.nowSec - this.windowSec * 0.85;
     // build spans: on → off pairing per (chan,note)
     const open = new Map();
     const spans = [];
@@ -113,7 +115,7 @@ export class Visualizer {
         open.delete(key);
       }
     }
-    for (const [key, st] of open) spans.push({ chan: Math.floor(key / 128), note: key % 128, start: st, end: nowSec + 0.1 });
+    for (const [key, st] of open) spans.push({ chan: Math.floor(key / 128), note: key % 128, start: st, end: this.nowSec + 0.1 });
 
     for (const s of spans) {
       const x0 = (s.start - t0) * pxPerSec;
