@@ -165,6 +165,72 @@ SdSetMVol; PsyQ SpuInit default main volume = 0x3FFF? → VERIFY (see Open Quest
 
 ## CHANGE LOG
 
+### 2026-12-21 (session 4: parallel audit round — 6 more bugs found & fixed)
+
+Agents A (SPU core) + B (modern engine) audited the session-3 work. Findings and fixes:
+
+**Agent A — SPU core (3 CRITICAL, all shared by C harness AND JS: goldens were
+self-consistently wrong — same failure class as the IIR_SRC_B bug):**
+1. **[CRITICAL] Voice counter wrap mask WRONG (spu.js + sh_spu.c).**
+   `0xFFE0FFFF` cleared bits 16-20; sample_index is BitField<u32,u8,12,5> — the
+   correct store mask is ~(0x1F<<12) = **0xFFFE0FFF**. Effect: after a block wrap
+   (index 28-31), the index landed at 12-15 instead of 0-3 → each 28-sample
+   ADPCM block was consumed in ~16 output samples → **EVERY VOICE PLAYED ~1.75×
+   (≈ +9.7 semitones, nearly an octave) TOO HIGH, with a glitch at every block
+   boundary. THIS was the root cause of the user's "incredibly distorted,
+   sounds are just wrong" complaint.** Spectral proof: old/new golden peak
+   ratios measured 1.757 / 1.753 / 1.752 = 28/16 exactly. FIXED both sides;
+   goldens regenerated.
+2. **[CRITICAL] Reverb address registers passed as ENUM INDEX, not VALUE.**
+   `_reverbRead(REV.IIR_SRC_A0)` passed 16 (the enum index) instead of
+   R[REV.IIR_SRC_A0] (the register VALUE = the RAM offset; swanstation does
+   ReverbRead(m_reverb_registers.IIR_SRC_A[lr])). All address operands were
+   affected (IIR_SRC/DEST, ACC_SRC, MIX_DEST), and FB_A/FB_B computed
+   index-minus-value. The game's ROOM preset delay network (offsets 0xEC..0x1358
+   halfwords) collapsed into the first ~240 bytes. Reverb tail/character wrong.
+   FIXED: all operands now read R[...] values.
+3. **[CRITICAL] IIR_INPUT_A/B used IIR_ALPHA; swanstation uses IIR_COEF**
+   (ROOM preset: 0xBA80 vs 0x6D80). FIXED.
+4. [MINOR] tickADSR int16 semantics (sign-extend reg_adsr_volume) — fixed in JS
+   (C harness already had (s16) casts).
+5. [MINOR] KON/KOFF register OR-vs-replace + missing SPUCNT path — documented,
+   unreachable through the PsyQ-level driver API (single-bit writes, SPU always
+   enabled). NOT fixed (no behavioral difference for this player).
+
+**Agent B — modern engine (3 CRITICAL + 5 MINOR):**
+1. **[CRITICAL] SONG_NAME_TO_SET wrong for 27/40 songs** (mine assumed
+   g_BgmTaskLoad was alphabetical — it is NOT: bgmIdx 15=H2, 38=H, 41=UFO).
+   Correct mapping = alphabetical position (A2=1 … Z4=40). FIXED in
+   js/core/layers.js + harness main.c; goldens regenerated AGAIN (H..Z4 layer
+   rows were wrong); regression test added for the mapping.
+2. **[CRITICAL] modern stop()/destroy() no-ops** (seq.stop() doesn't exist;
+   synth.disconnect() throws with no args — both swallowed by empty catches →
+   music kept playing after Stop; two songs played simultaneously after
+   Stop→Play). FIXED: stop() = seq.pause() + stopAll(true); destroy() =
+   synth.destroy() + master/analyser disconnect + cancellation flag.
+   Browser-verified: peak 0 within 1s of Stop; single player after replay.
+3. **[CRITICAL] load() uncancellable** (Stop during async load resurrected a
+   leaked player or threw a spurious error toast). FIXED: _destroyed generation
+   flag checked after every await; mid-load destroy now tears the synth down.
+4. [MINOR] Layer-0 channels without authored CC7 played at SF2/GM default 100
+   instead of libsd default 127 → modern bake now injects CC7=127 at t=0 for
+   layer-0 channels (authored CC7 still overrides later). FIXED.
+5. [MINOR] Modern export blocked the UI (single synchronous render). FIXED:
+   renderModernOffline yields every ~0.5 s of audio (onYield hook).
+6. [MINOR] onMidiInfo suppression without try/finally (engine.js). FIXED.
+7. [MINOR] addModule re-ran per player instance. FIXED: per-context WeakSet.
+8. [MINOR] loopCount=Infinity with marker-less KDTs never advances the
+   playlist (BasicMIDI falls back to first-note/last-event loop). Documented;
+   all 40 SH1 BGMs have loop markers (verified: marker scan).
+
+**Verification after ALL fixes:** 40/40 goldens byte-identical (regenerated
+twice: once for the SPU fixes, once for the mapping fix); demos B2/C/T over 10s
+PASS; sf2Export 90/90; midiExport 4339; FLAC 491; MP3 48; modernSpessa ALL
+(incl. new mapping assertions). Browser (trusted clicks): HW play (FFT
+fundamental now ~65 Hz series — correct pitch, was 1.75× high), stop = silence
+in ≤1s (both engines), modern stop→play single player, next-track OK, zero
+page errors. VLM final audit: layout/viz/layers/transport clean.
+
 ### 2026-12-21 (session 3: audit round — user reports "distorted HW audio, broken modern mode")
 
 User reports: HW emulation "incredibly distorted", sounds "just wrong"; modern mode broken.
@@ -460,3 +526,73 @@ subpath-safe: /tools/kdt-player/).
 - KNOWN BLOCKER (needs user action): GitHub Pages cannot be enabled via the provided
   PAT (no pages/administration permission — tried API + configure-pages enablement +
   GITHUB_TOKEN). One click needed: repo Settings → Pages → Source: GitHub Actions.
+
+### 2026-12-21 (session 4: AUDIT AGENT A — SPU core audit vs REAL swanstation; REPORT ONLY, nothing fixed)
+
+Audited kdt-player/js/core/spu.js + tables.js line-by-line against
+/home/z/my-project/swanstation/src/core/{spu.cpp,spu.h} (pristine single-commit checkout,
+no local mods). THREE CRITICAL accuracy bugs found (all present in BOTH spu.js AND the
+C harness sh_spu.c — i.e. JS-vs-harness goldens are self-consistently WRONG, same failure
+mode as the session-3 IIR_SRC_B bug). Session-3's claim "audited every function; only
+divergence found was IIR_SRC_B cross" is FALSE.
+
+1. **CRITICAL — voice counter wrap mask wrong (spu.js:525, sh_spu.c:536).**
+   `counter_bits & 0xFFE0FFFF` clears bits 16..20, but sample_index lives in bits 12..16
+   (swanstation BitField SetValue mask = ~0x1F000 = 0xFFFE0FFF). After every block
+   transition sample_index becomes 12..15 instead of 0..3 → each 28-sample block is
+   consumed in ~13..16 output samples → EVERY voice plays ~1.75× pitch (+~9.7 semitones)
+   with a phase skip + block-boundary glitch. PROVEN live: identical ADPCM blocks at
+   nominal pitch 0x1000 render with output period 16 with shipped code, period 28 (=correct
+   swanstation) with the mask corrected to 0xFFFE0FFF. This alone explains "incredibly
+   distorted, sounds just wrong" that the session-3 fixes did NOT cure.
+2. **CRITICAL — reverb address registers used as INDEX, not VALUE (spu.js:405-410,412,415,
+   419,422-424,427-432,435-438,440-441,448-449; sh_spu.c:427-458).** swanstation passes
+   `m_reverb_registers.IIR_SRC_A[lr]` etc. (the game-written VALUE, 8-byte units, <<2 in
+   ReverbRead/Write); spu.js passes `REV.IIR_SRC_A0` etc. (enum index 0..31). With the
+   game's ROOM preset (libsd SpuSetReverbModeParam, live in engine.js:62/libsd.js:503),
+   spu.js reads/writes reverb RAM at offsets 0x27..0x74 halfwords instead of 0xEC..0x1358
+   (instrumented proof) → the ROOM reverb becomes a ~0.4-2.6 ms comb instead of the
+   authored 5-40 ms delay network; work area beyond ~240 bytes never touched. FB_A/FB_B
+   are additionally wrong: `(INDEX - R[FB_SRC])` instead of `(VALUE - VALUE)`.
+3. **CRITICAL — IIR_INPUT_A/B use IIR_ALPHA instead of IIR_COEF (spu.js:412,415;
+   sh_spu.c:427,430).** swanstation spu.cpp:1572/1576 multiplies IIR_SRC by IIR_COEF
+   (preset 0xBA80); both ports multiply by IIR_ALPHA (preset 0x6D80) → wrong reverb
+   input gain/character.
+   (Session-3 IIR_SRC_B cross fix itself verified CORRECTLY applied: spu.js:406-408.)
+4. MINOR — tickADSR sign handling: spu.js:196,199-200 pass `reg_adsr_volume|0`
+   (unsigned 0x8000..0xFFFF) into envelope.tick/reached-check; swanstation (and the
+   harness, `(s16)` casts) use int16 semantics. Only reachable if a game writes ≥0x8000
+   to voice reg 0x0C — no driver path does (dormant), but it also diverges from our own
+   harness.
+5. MINOR — setKeyOn/setKeyOff OR into the pending registers (spu.js:673,678); hardware/
+   swanstation REPLACE the written 16-bit half (spu.cpp:356,363,370,377). Differs only
+   when two same-half KON writes land inside one sample period (rare via PsyQ-level API).
+6. MINOR/INFO — no SPUCNT write path in spu.js: swanstation's enable 1→0 → ForceOff all
+   voices (spu.cpp:493-499) not modeled; cnt_enable stored unused; noise_clock/irq9 have
+   no setter (always 0). Dormant for this player.
+7. INFO — deliberate omissions (no divergence claims): CD-audio mix, capture buffers, RAM
+   IRQs, transfer FIFO. Dead hook `voice._interp` (spu.js:498) never defined — harmless.
+
+VERIFIED MATCHING swanstation exactly: ADSR table (all 128×2 entries incl. signed
+decreasing shifts), VolumeEnvelope tick (exp rules incl. 0x6000/40/44 cases),
+VolumeSweep reset/tick (signed 15-bit fixed ×2), keyOn/keyOff/forceOff,
+UpdateADSREnvelope (every bitfield: AR 8-14, AEXP 15, DR 4-7<<2, SL 0-3, SR 22-28,
+SDEC 30, SEXP 31, RR 16-20<<2, REXP 21), DecodeBlock (shift>12→9, filter min 4, filter
+tables, history rotation [30]/[29]/[28]→[2]/[1]/[0], nibble sign-extend, >>6, Clamp16),
+Interpolate (gauss indices 0x0FF-i/0x1FF-i/0x100+i/0x000+i; counter bits 4-11/12-16;
+gauss table in tables.js = 512/512 entries EXACT), SampleVoice gating/noise/pitch-mod
+(clamp +0x8000, uint16 wrap)/step clamp 0x3FFF/endx/loop flags/forceOff, Execute order
+(voices→mute→noise→reverb(Clamp16 in)→main vol after clamp→main vol tick; KON/KOFF after
+1st sample of batch), reverb resamplers 4422/2244 (coeffs, src[19] middle term, >>15/>>14,
+phase), down/upsample buffer writes, ReverbMemoryAddress bit math (offset<<13>>31 sign
+trick, MASK 0x3FFFF, ×2 bytes), mBASE<<2 & 0x3FFFF + current=base, current-address
+wrap-to-base, vLOUT/vROUT via applyVolume, writeVoiceReg semantics incl.
+ignore_loop_address (0x0E), readVoiceReg 0x0C+ gating, _readS16 little-endian, RAM
+masking, UpdateNoise (waveform/freq tables, level math, 16-bit mask equivalence).
+
+NEXT ACTIONS (not performed — report only): fix #1-#3 in BOTH sh_spu.c and spu.js
+identically (correct mask 0xFFFE0FFF; pass R[REV.*] register VALUES to
+reverb_read/write incl. FB_A = R[MIX_DEST_A]-R[FB_SRC_A]; use IIR_COEF for IIR_INPUT),
+regenerate all goldens, re-listen (the pitch + reverb character should change
+dramatically), and re-run a REAL swanstation diff of the harness (not JS-vs-harness).
+Minor #4/#5 optional.

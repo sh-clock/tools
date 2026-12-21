@@ -347,7 +347,13 @@ export function exportMidi(kdtBytes, options = {}) {
       const inject = [];
       for (let ch = 0; ch < 16; ch++) {
         const v = row[ch];
-        if (v === 0) continue;
+        if (v === 0) {
+          // layer-0 channel: keep authored CC7, but pin the DEFAULT to 127 at
+          // t=0 — libsd initializes mvol_3=127 while GM/SF2 players default
+          // CC7 to 100 (an authored CC7 later in the song still overrides).
+          inject.push({ t: 0, type: 'cc', ch, ctrl: 7, val: 127 });
+          continue;
+        }
         inject.push({ t: 0, type: 'cc', ch, ctrl: 7, val: (mask >> (v - 1)) & 1 ? 127 : 0 });
       }
       if (inject.length) tracks[0].events.unshift(...inject);

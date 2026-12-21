@@ -59,15 +59,22 @@ export const SONG_LAYER_CHANNELS = [
 ];
 
 // USA-version song name -> channel-set row.
-// bgmIdx (g_BgmTaskLoad order): A2=2 B=3 B2=4 C=5 C2=6 D=7 D2=8 E=9 E2=10
-// F=11 F2=12 G=13 G2=14 H=15 H2=16 I=17 J=18 J2=19 K=20 K2=21 L=22 M=23 N=24
-// O=25 P=26 Q=27 R=28 S=29 T=30 T2=31 U=32 UFO=33 V=34 W2=35 X=36 Y=37 Z=38
-// Z2=39 Z3=40 Z4=41 -> g_BgmChannelSetTask[bgmIdx] -> SD_TASK_CHANNEL_SET index.
+// Derivation (VERIFIED against the decomp sources, session-4 audit):
+//   song -> bgmIdx via g_BgmTaskLoad (song_control.c; NOTE the table is NOT
+//   alphabetical: bgmIdx 15 loads H2 (task 46), 38 loads H (task 45), 41 loads
+//   UFO (task 63) — tasks map to files via g_AudioData[54 + task],
+//   audio_data.USA.inc: 32=A2 33=B 34=B2 35=C 36=C2 37=D 38=D2 39=E 40=E2
+//   41=F 42=F2 43=G 44=G2 45=H 46=H2 47=I 48=J 49=J2 50=K 51=K2 52=L 53=M
+//   54=N 55=O 56=P 57=Q 58=R 59=S 60=T 61=T2 62=U 63=UFO 64=V 65=W2 66=X
+//   67=Y 68=Z 69=Z2 70=Z3 71=Z4)
+//   then bgmIdx -> SD_TASK_CHANNEL_SET index via g_BgmChannelSetTask
+//   (song_control.c). The net result: set == ALPHABETICAL POSITION of the
+//   song (A2=1, B=2, B2=3, C=4, ... H=14, H2=15, ... Z4=40).
 export const SONG_NAME_TO_SET = {
   A2: 1, B: 2, B2: 3, C: 4, C2: 5, D: 6, D2: 7, E: 8, E2: 9, F: 10, F2: 11,
-  G: 12, G2: 13, H: 15, H2: 16, I: 17, J: 18, J2: 19, K: 20, K2: 21, L: 22,
-  M: 23, N: 24, O: 25, P: 26, Q: 27, R: 28, S: 29, T: 30, T2: 31, U: 33,
-  UFO: 34, V: 35, W2: 36, X: 37, Y: 38, Z: 14, Z2: 39, Z3: 40, Z4: 32,
+  G: 12, G2: 13, H: 14, H2: 15, I: 16, J: 17, J2: 18, K: 19, K2: 20, L: 21,
+  M: 22, N: 23, O: 24, P: 25, Q: 26, R: 27, S: 28, T: 29, T2: 30, U: 31,
+  UFO: 32, V: 33, W2: 34, X: 35, Y: 36, Z: 37, Z2: 38, Z3: 39, Z4: 40,
 };
 
 /** Detect the channel-set row for a KDT filename (e.g. "B2.KDT" -> 3).

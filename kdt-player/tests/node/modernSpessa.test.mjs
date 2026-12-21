@@ -54,9 +54,17 @@ for (const s of songs) {
 }
 
 // ---------- Test 2: layer baking (B2: set 3 row has ch1-5 layer 2, ch6-8 layer 1) ----------
-console.log('--- Test 2: B2 layer baking ---');
+console.log('--- Test 2: B2 layer baking + song-set mapping ---');
 const b2set = detectSongSet('B2.KDT');
 assert.equal(b2set, 3, 'B2 -> channel-set row 3');
+// corrected mapping (session-4 audit): set == alphabetical position
+assert.equal(detectSongSet('T.KDT'), 29, 'T -> row 29 (alphabetical position)');
+assert.equal(detectSongSet('H.KDT'), 14, 'H -> row 14');
+assert.equal(detectSongSet('H2.KDT'), 15, 'H2 -> row 15');
+assert.equal(detectSongSet('Z.KDT'), 37, 'Z -> row 37');
+assert.equal(detectSongSet('Z4.KDT'), 40, 'Z4 -> row 40');
+assert.equal(detectSongSet('UFO.KDT'), 32, 'UFO -> row 32');
+assert.equal(detectSongSet('UNKNOWN.KDT'), 0, 'unknown -> 0 (authored)');
 {
   const on = await renderModernOffline(data.B2.kdt, data.B2.vab, new LayerConfig(3, 0x7F, false), 5, null, 'B2-on');
   const off = await renderModernOffline(data.B2.kdt, data.B2.vab, new LayerConfig(3, 0x00, false), 5, null, 'B2-off');

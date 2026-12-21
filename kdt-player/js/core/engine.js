@@ -112,12 +112,15 @@ export class HwEngine {
     if (lc.row && !lc.authored && this.tick_n >= 10) {
       const hook = this.libsd.onMidiInfo;
       this.libsd.onMidiInfo = null;
-      for (let ch = 0; ch < 16; ch++) {
-        const v = lc.row[ch];
-        if (v === 0) continue;
-        this.libsd.SdSetMidiVol(0, ch, (lc.mask >> (v - 1)) & 1 ? 127 : 0);
+      try {
+        for (let ch = 0; ch < 16; ch++) {
+          const v = lc.row[ch];
+          if (v === 0) continue;
+          this.libsd.SdSetMidiVol(0, ch, (lc.mask >> (v - 1)) & 1 ? 127 : 0);
+        }
+      } finally {
+        this.libsd.onMidiInfo = hook;
       }
-      this.libsd.onMidiInfo = hook;
     }
 
     if (this.timer_sync >= 11) {

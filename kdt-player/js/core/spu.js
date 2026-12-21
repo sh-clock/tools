@@ -193,11 +193,13 @@ class Voice {
     this.adsr_phase = ADSRPhase.Off;
   }
   tickADSR() {
-    this.reg_adsr_volume = this.adsr_envelope.tick(this.reg_adsr_volume | 0) & 0xFFFF;
+    // regs.adsr_volume is int16_t in swanstation — sign-extend for exact
+    // semantics (only reachable ≥0x8000 via a direct register write).
+    this.reg_adsr_volume = this.adsr_envelope.tick(this.reg_adsr_volume << 16 >> 16) & 0xFFFF;
     if (this.adsr_phase !== ADSRPhase.Sustain) {
       const reached = this.adsr_envelope.decreasing
-        ? ((this.reg_adsr_volume | 0) <= this.adsr_target)
-        : ((this.reg_adsr_volume | 0) >= this.adsr_target);
+        ? ((this.reg_adsr_volume << 16 >> 16) <= this.adsr_target)
+        : ((this.reg_adsr_volume << 16 >> 16) >= this.adsr_target);
       if (reached) {
         this.adsr_phase = getNextADSRPhase(this.adsr_phase);
         this.updateAdsrdEnvelope();
@@ -401,35 +403,39 @@ export class SPU {
 
       for (let lr = 0; lr < 2; lr++) {
         if (this.cnt_reverb_master_enable) {
-          const inCoef = lr === 0 ? R[REV.IN_COEF_L] : R[REV.IN_COEF_R];
-          const IIR_SRC_A = lr === 0 ? REV.IIR_SRC_A0 : REV.IIR_SRC_A1;
-          // VERBATIM swanstation: IIR_SRC_B[lr ^ 1] — the source is CROSSED
-          // (left channel reads IIR_SRC_B1, right reads IIR_SRC_B0).
-          const IIR_SRC_B = lr === 0 ? REV.IIR_SRC_B1 : REV.IIR_SRC_B0;
-          const IIR_DEST_A = lr === 0 ? REV.IIR_DEST_A0 : REV.IIR_DEST_A1;
-          const IIR_DEST_B = lr === 0 ? REV.IIR_DEST_B0 : REV.IIR_DEST_B1;
+          // VERBATIM swanstation ProcessReverb: the *register VALUES* are the
+          // reverb-RAM offsets (ReverbRead does address<<2); the coefficient
+          // for the IIR inputs is IIR_COEF (not IIR_ALPHA). IIR_SRC_B is
+          // CROSSED: left reads IIR_SRC_B1, right reads IIR_SRC_B0.
+          const inCoef = this._s16(lr === 0 ? R[REV.IN_COEF_L] : R[REV.IN_COEF_R]);
+          const iirCoef = this._s16(R[REV.IIR_COEF]);
+          const iirAlpha = this._s16(R[REV.IIR_ALPHA]);
+          const IIR_SRC_A = this._s16(lr === 0 ? R[REV.IIR_SRC_A0] : R[REV.IIR_SRC_A1]);
+          const IIR_SRC_B = this._s16(lr === 0 ? R[REV.IIR_SRC_B1] : R[REV.IIR_SRC_B0]);
+          const IIR_DEST_A = this._s16(lr === 0 ? R[REV.IIR_DEST_A0] : R[REV.IIR_DEST_A1]);
+          const IIR_DEST_B = this._s16(lr === 0 ? R[REV.IIR_DEST_B0] : R[REV.IIR_DEST_B1]);
           const IIR_INPUT_A = reverbSat(
-            ((((this._reverbRead(IIR_SRC_A) * this._s16(R[REV.IIR_ALPHA])) >> 14) +
-              ((downsampled[lr] * this._s16(inCoef)) >> 14)) >> 1));
+            ((((this._reverbRead(IIR_SRC_A) * iirCoef) >> 14) +
+              ((downsampled[lr] * inCoef) >> 14)) >> 1));
           const IIR_INPUT_B = reverbSat(
-            ((((this._reverbRead(IIR_SRC_B) * this._s16(R[REV.IIR_ALPHA])) >> 14) +
-              ((downsampled[lr] * this._s16(inCoef)) >> 14)) >> 1));
+            ((((this._reverbRead(IIR_SRC_B) * iirCoef) >> 14) +
+              ((downsampled[lr] * inCoef) >> 14)) >> 1));
           const IIR_A = reverbSat(
-            ((((IIR_INPUT_A * this._s16(R[REV.IIR_ALPHA])) >> 14) +
-              (iiasm(this._s16(R[REV.IIR_ALPHA]), this._reverbRead(IIR_DEST_A, -1)) >> 14)) >> 1));
+            ((((IIR_INPUT_A * iirAlpha) >> 14) +
+              (iiasm(iirAlpha, this._reverbRead(IIR_DEST_A, -1)) >> 14)) >> 1));
           const IIR_B = reverbSat(
-            ((((IIR_INPUT_B * this._s16(R[REV.IIR_ALPHA])) >> 14) +
-              (iiasm(this._s16(R[REV.IIR_ALPHA]), this._reverbRead(IIR_DEST_B, -1)) >> 14)) >> 1));
+            ((((IIR_INPUT_B * iirAlpha) >> 14) +
+              (iiasm(iirAlpha, this._reverbRead(IIR_DEST_B, -1)) >> 14)) >> 1));
           this._reverbWrite(IIR_DEST_A, IIR_A);
           this._reverbWrite(IIR_DEST_B, IIR_B);
         }
 
-        const ACC_SRC_A = lr === 0 ? REV.ACC_SRC_A0 : REV.ACC_SRC_A1;
-        const ACC_SRC_B = lr === 0 ? REV.ACC_SRC_B0 : REV.ACC_SRC_B1;
-        const ACC_SRC_C = lr === 0 ? REV.ACC_SRC_C0 : REV.ACC_SRC_C1;
-        const ACC_SRC_D = lr === 0 ? REV.ACC_SRC_D0 : REV.ACC_SRC_D1;
-        const MIX_DEST_A = lr === 0 ? REV.MIX_DEST_A0 : REV.MIX_DEST_A1;
-        const MIX_DEST_B = lr === 0 ? REV.MIX_DEST_B0 : REV.MIX_DEST_B1;
+        const ACC_SRC_A = this._s16(lr === 0 ? R[REV.ACC_SRC_A0] : R[REV.ACC_SRC_A1]);
+        const ACC_SRC_B = this._s16(lr === 0 ? R[REV.ACC_SRC_B0] : R[REV.ACC_SRC_B1]);
+        const ACC_SRC_C = this._s16(lr === 0 ? R[REV.ACC_SRC_C0] : R[REV.ACC_SRC_C1]);
+        const ACC_SRC_D = this._s16(lr === 0 ? R[REV.ACC_SRC_D0] : R[REV.ACC_SRC_D1]);
+        const MIX_DEST_A = this._s16(lr === 0 ? R[REV.MIX_DEST_A0] : R[REV.MIX_DEST_A1]);
+        const MIX_DEST_B = this._s16(lr === 0 ? R[REV.MIX_DEST_B0] : R[REV.MIX_DEST_B1]);
 
         const ACC =
           ((this._reverbRead(ACC_SRC_A) * this._s16(R[REV.ACC_COEF_A])) >> 14) +
@@ -437,8 +443,8 @@ export class SPU {
           ((this._reverbRead(ACC_SRC_C) * this._s16(R[REV.ACC_COEF_C])) >> 14) +
           ((this._reverbRead(ACC_SRC_D) * this._s16(R[REV.ACC_COEF_D])) >> 14);
 
-        const FB_A = this._reverbRead((MIX_DEST_A - R[REV.FB_SRC_A]) & 0xFFFF);
-        const FB_B = this._reverbRead((MIX_DEST_B - R[REV.FB_SRC_B]) & 0xFFFF);
+        const FB_A = this._reverbRead((MIX_DEST_A - this._s16(R[REV.FB_SRC_A])) & 0xFFFF);
+        const FB_B = this._reverbRead((MIX_DEST_B - this._s16(R[REV.FB_SRC_B])) & 0xFFFF);
         const MDA = reverbSat((ACC + ((FB_A * reverbNeg(this._s16(R[REV.FB_ALPHA]))) >> 14)) >> 1);
         const MDB = reverbSat(
           FB_A + ((((MDA * this._s16(R[REV.FB_ALPHA])) >> 14) + ((FB_B * reverbNeg(this._s16(R[REV.FB_X]))) >> 14)) >> 1));
@@ -522,7 +528,9 @@ export class SPU {
     if (((voice.counter_bits >> 12) & 0x1F) >= NUM_SAMPLES_PER_ADPCM_BLOCK) {
       let si = (voice.counter_bits >> 12) & 0x1F;
       si = (si - NUM_SAMPLES_PER_ADPCM_BLOCK) & 0x1F;
-      voice.counter_bits = (voice.counter_bits & 0xFFE0FFFF) | ((si << 12) >>> 0);
+      // sample_index is BitField<u32, u8, 12, 5> (bits 12..16): the store mask is
+      // ~(0x1F << 12) = 0xFFFE0FFF (VERBATIM swanstation bitfield semantics).
+      voice.counter_bits = (voice.counter_bits & 0xFFFE0FFF) | ((si << 12) >>> 0);
       voice.has_samples = 0;
       voice.is_first_block = 0;
       voice.current_address = (voice.current_address + 2) & 0xFFFF;

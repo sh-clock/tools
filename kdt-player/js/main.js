@@ -492,7 +492,10 @@ async function doExport() {
       if (state.mode === 'modern') {
         const r = await renderModernOffline(t.kdt, t.vab, lc, dur, (p) => {
           setStatus(`rendering (modern)… ${(p * 100).toFixed(0)}%`);
-        }, t.name);
+        }, t.name, async () => {
+          // yield to the event loop so the status paints (every ~0.5 s of audio)
+          await new Promise(res => setTimeout(res, 0));
+        });
         pcm = r.pcm;
       } else {
         const eng = new HwEngine();

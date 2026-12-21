@@ -99,18 +99,19 @@ static const u8 g_layer_rows[41][16] = {
     { 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0 }
 };
 
-/* Song base name -> channel-set row (g_BgmTaskLoad/g_BgmChannelSetTask/g_AudioData
- * cross-reference, USA version). bgmIdx: A2=2 B=3 B2=4 C=5 C2=6 D=7 D2=8 E=9 E2=10
- * F=11 F2=12 G=13 G2=14 H=15 H2=16 I=17 J=18 J2=19 K=20 K2=21 L=22 M=23 N=24 O=25
- * P=26 Q=27 R=28 S=29 T=30 T2=31 U=32 UFO=33 V=34 W2=35 X=36 Y=37 Z=38 Z2=39 Z3=40 Z4=41. */
+/* Song base name -> channel-set row. Derivation (session-4 audit, VERIFIED):
+ *   g_BgmTaskLoad (song_control.c) is NOT alphabetical (bgmIdx 15=H2, 38=H,
+ *   41=UFO; task->file via g_AudioData[54+task], audio_data.USA.inc).
+ *   Cross-referenced with g_BgmChannelSetTask, the net result is simply:
+ *   set == alphabetical position of the song (A2=1 ... Z4=40). */
 static const struct { const char *name; u8 set; } g_song_sets[] = {
     { "A2", 1 }, { "B", 2 }, { "B2", 3 }, { "C", 4 }, { "C2", 5 }, { "D", 6 },
     { "D2", 7 }, { "E", 8 }, { "E2", 9 }, { "F", 10 }, { "F2", 11 }, { "G", 12 },
-    { "G2", 13 }, { "H", 15 }, { "H2", 16 }, { "I", 17 }, { "J", 18 }, { "J2", 19 },
-    { "K", 20 }, { "K2", 21 }, { "L", 22 }, { "M", 23 }, { "N", 24 }, { "O", 25 },
-    { "P", 26 }, { "Q", 27 }, { "R", 28 }, { "S", 29 }, { "T", 30 }, { "T2", 31 },
-    { "U", 33 }, { "UFO", 34 }, { "V", 35 }, { "W2", 36 }, { "X", 37 }, { "Y", 38 },
-    { "Z", 14 }, { "Z2", 39 }, { "Z3", 40 }, { "Z4", 32 }
+    { "G2", 13 }, { "H", 14 }, { "H2", 15 }, { "I", 16 }, { "J", 17 }, { "J2", 18 },
+    { "K", 19 }, { "K2", 20 }, { "L", 21 }, { "M", 22 }, { "N", 23 }, { "O", 24 },
+    { "P", 25 }, { "Q", 26 }, { "R", 27 }, { "S", 28 }, { "T", 29 }, { "T2", 30 },
+    { "U", 31 }, { "UFO", 32 }, { "V", 33 }, { "W2", 34 }, { "X", 35 }, { "Y", 36 },
+    { "Z", 37 }, { "Z2", 38 }, { "Z3", 39 }, { "Z4", 40 }
 };
 
 static int detect_song_set(const char *kdt_path)

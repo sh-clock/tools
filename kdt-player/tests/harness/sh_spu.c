@@ -423,39 +423,42 @@ static void process_reverb(ShSpu *spu, s16 left_in, s16 right_in, s32 *left_out,
 
         for (u32 lr = 0; lr < 2; lr++) {
             if (spu->cnt_reverb_master_enable) {
+                /* VERBATIM swanstation ProcessReverb: the *register VALUES* are the
+                 * reverb-RAM offsets (reverb_read does address<<2); the IIR input
+                 * coefficient is IIR_COEF (not IIR_ALPHA); IIR_SRC_B is crossed. */
                 const s16 IIR_INPUT_A = reverb_sat(
-                    ((((s32)reverb_read(spu, lr == 0 ? R_IIR_SRC_A0 : R_IIR_SRC_A1, 0) * (s16)RR(R_IIR_ALPHA)) >> 14) +
+                    ((((s32)reverb_read(spu, RR(lr == 0 ? R_IIR_SRC_A0 : R_IIR_SRC_A1), 0) * (s16)RR(R_IIR_COEF)) >> 14) +
                      ((downsampled[lr] * (s16)RR(lr == 0 ? R_IN_COEF_L : R_IN_COEF_R)) >> 14)) >> 1);
                 const s16 IIR_INPUT_B = reverb_sat(
-                    ((((s32)reverb_read(spu, lr == 0 ? R_IIR_SRC_B1 : R_IIR_SRC_B0, 0) * (s16)RR(R_IIR_ALPHA)) >> 14) +
+                    ((((s32)reverb_read(spu, RR(lr == 0 ? R_IIR_SRC_B1 : R_IIR_SRC_B0), 0) * (s16)RR(R_IIR_COEF)) >> 14) +
                      ((downsampled[lr] * (s16)RR(lr == 0 ? R_IN_COEF_L : R_IN_COEF_R)) >> 14)) >> 1);
                 const s16 IIR_A = reverb_sat(
                     ((((IIR_INPUT_A * (s16)RR(R_IIR_ALPHA)) >> 14) +
-                      (iiasm((s16)RR(R_IIR_ALPHA), reverb_read(spu, lr == 0 ? R_IIR_DEST_A0 : R_IIR_DEST_A1, -1)) >> 14)) >> 1));
+                      (iiasm((s16)RR(R_IIR_ALPHA), reverb_read(spu, RR(lr == 0 ? R_IIR_DEST_A0 : R_IIR_DEST_A1), -1)) >> 14)) >> 1));
                 const s16 IIR_B = reverb_sat(
                     ((((IIR_INPUT_B * (s16)RR(R_IIR_ALPHA)) >> 14) +
-                      (iiasm((s16)RR(R_IIR_ALPHA), reverb_read(spu, lr == 0 ? R_IIR_DEST_B0 : R_IIR_DEST_B1, -1)) >> 14)) >> 1));
+                      (iiasm((s16)RR(R_IIR_ALPHA), reverb_read(spu, RR(lr == 0 ? R_IIR_DEST_B0 : R_IIR_DEST_B1), -1)) >> 14)) >> 1));
 
-                reverb_write(spu, lr == 0 ? R_IIR_DEST_A0 : R_IIR_DEST_A1, IIR_A);
-                reverb_write(spu, lr == 0 ? R_IIR_DEST_B0 : R_IIR_DEST_B1, IIR_B);
+                reverb_write(spu, RR(lr == 0 ? R_IIR_DEST_A0 : R_IIR_DEST_A1), IIR_A);
+                reverb_write(spu, RR(lr == 0 ? R_IIR_DEST_B0 : R_IIR_DEST_B1), IIR_B);
             }
 
             const s32 ACC =
-                (((s32)reverb_read(spu, lr == 0 ? R_ACC_SRC_A0 : R_ACC_SRC_A1, 0) * (s16)RR(R_ACC_COEF_A)) >> 14) +
-                (((s32)reverb_read(spu, lr == 0 ? R_ACC_SRC_B0 : R_ACC_SRC_B1, 0) * (s16)RR(R_ACC_COEF_B)) >> 14) +
-                (((s32)reverb_read(spu, lr == 0 ? R_ACC_SRC_C0 : R_ACC_SRC_C1, 0) * (s16)RR(R_ACC_COEF_C)) >> 14) +
-                (((s32)reverb_read(spu, lr == 0 ? R_ACC_SRC_D0 : R_ACC_SRC_D1, 0) * (s16)RR(R_ACC_COEF_D)) >> 14);
+                (((s32)reverb_read(spu, RR(lr == 0 ? R_ACC_SRC_A0 : R_ACC_SRC_A1), 0) * (s16)RR(R_ACC_COEF_A)) >> 14) +
+                (((s32)reverb_read(spu, RR(lr == 0 ? R_ACC_SRC_B0 : R_ACC_SRC_B1), 0) * (s16)RR(R_ACC_COEF_B)) >> 14) +
+                (((s32)reverb_read(spu, RR(lr == 0 ? R_ACC_SRC_C0 : R_ACC_SRC_C1), 0) * (s16)RR(R_ACC_COEF_C)) >> 14) +
+                (((s32)reverb_read(spu, RR(lr == 0 ? R_ACC_SRC_D0 : R_ACC_SRC_D1), 0) * (s16)RR(R_ACC_COEF_D)) >> 14);
 
-            const s16 FB_A = reverb_read(spu, (lr == 0 ? R_MIX_DEST_A0 : R_MIX_DEST_A1) - RR(R_FB_SRC_A), 0);
-            const s16 FB_B = reverb_read(spu, (lr == 0 ? R_MIX_DEST_B0 : R_MIX_DEST_B1) - RR(R_FB_SRC_B), 0);
+            const s16 FB_A = reverb_read(spu, (RR(lr == 0 ? R_MIX_DEST_A0 : R_MIX_DEST_A1) - RR(R_FB_SRC_A)) & 0xFFFF, 0);
+            const s16 FB_B = reverb_read(spu, (RR(lr == 0 ? R_MIX_DEST_B0 : R_MIX_DEST_B1) - RR(R_FB_SRC_B)) & 0xFFFF, 0);
             const s16 MDA = reverb_sat((ACC + ((FB_A * reverb_neg((s16)RR(R_FB_ALPHA))) >> 14)) >> 1);
             const s16 MDB = reverb_sat(
                 FB_A + ((((MDA * (s16)RR(R_FB_ALPHA)) >> 14) + ((FB_B * reverb_neg((s16)RR(R_FB_X))) >> 14)) >> 1));
             const s16 IVB = reverb_sat(FB_B + ((MDB * (s16)RR(R_FB_X)) >> 15));
 
             if (spu->cnt_reverb_master_enable) {
-                reverb_write(spu, lr == 0 ? R_MIX_DEST_A0 : R_MIX_DEST_A1, MDA);
-                reverb_write(spu, lr == 0 ? R_MIX_DEST_B0 : R_MIX_DEST_B1, MDB);
+                reverb_write(spu, RR(lr == 0 ? R_MIX_DEST_A0 : R_MIX_DEST_A1), MDA);
+                reverb_write(spu, RR(lr == 0 ? R_MIX_DEST_B0 : R_MIX_DEST_B1), MDB);
             }
 
             spu->reverb_upsample_buffer[lr][(spu->reverb_resample_buffer_position >> 1) | 0x20] =
@@ -530,10 +533,11 @@ static void sample_voice(ShSpu *spu, u32 voice_index, s32 *out_left, s32 *out_ri
 
     if (((voice->counter.counter_bits >> 12) & 0x1F) >= NUM_SAMPLES_PER_ADPCM_BLOCK) {
         /* next block: subtract 28 from the 5-bit sample index (mirrors BitField wrap).
-         * sample_index occupies bits 12..16; bits 17+ are always zero. */
+         * sample_index is BitField<u32, u8, 12, 5>: the store mask is
+         * ~(0x1F << 12) = 0xFFFE0FFF (VERBATIM swanstation bitfield semantics). */
         u32 si = (voice->counter.counter_bits >> 12) & 0x1F;
         si = (si - NUM_SAMPLES_PER_ADPCM_BLOCK) & 0x1F;
-        voice->counter.counter_bits = (voice->counter.counter_bits & 0xFFE0FFFFu) | (si << 12);
+        voice->counter.counter_bits = (voice->counter.counter_bits & 0xFFFE0FFFu) | (si << 12);
         voice->has_samples = 0;
         voice->is_first_block = 0;
         voice->current_address += 2;

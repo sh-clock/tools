@@ -14,7 +14,9 @@
 //    measured against SpessaSynth: square law to <1%) so the modern path
 //    reproduces the game's linear dynamics.
 //  - Mix: the game's BGM layer model is baked into the MIDI (layer-0 channels
-//    keep authored CC7; layers 1..7 get their steady-state 127/0).
+//    keep authored CC7 — with a CC7=127 default injected, since SF2 players
+//    default to 100 while libsd defaults to 127; layers 1..7 get their
+//    steady-state 127/0).
 //  - Loudness: the game plays BGM at sequence volume 39/127 (SdSeqSetVol(0,
 //    Q7_MULT(40,126), ...) after SdSeqPlay). The adapter applies 39/127 as a
 //    master gain so modern playback matches the game's level (the exported
@@ -22,7 +24,7 @@
 //
 // Realtime: AudioWorklet (vendor/spessasynth_processor.min.js — official
 // SpessaSynth build). Offline (export): SpessaSynthProcessor.process() in a
-// worker-free loop (Node tests) or OfflineAudioContext in the browser.
+// worker-free loop (Node tests) or chunked rendering in the browser.
 
 import { WorkletSynthesizer, Sequencer, SoundBankLoader, SpessaSynthProcessor,
          SpessaSynthSequencer, BasicMIDI } from '../vendor/spessasynth_lib.bundle.js';
@@ -33,11 +35,11 @@ import { exportMidi } from '../export/midiExport.js';
 export const GAME_SEQ_VOL = 39 / 127;
 
 const WORKLET_URL = new URL('../vendor/spessasynth_processor.min.js', import.meta.url);
+// the worklet module is per-AudioContext — addModule once per context
+const _workletReadyContexts = new WeakSet();
 
 export class ModernSpessaPlayer {
-  /**
-   * @param {AudioContext} ctx shared app AudioContext
-   */
+  /** @param {AudioContext} ctx shared app AudioContext */
   constructor(ctx) {
     this.ctx = ctx;
     this.synth = null;
@@ -52,7 +54,7 @@ export class ModernSpessaPlayer {
     this.onNoteOn = null;   // (ch, midi, vel) => void  (visualization)
     this.onNoteOff = null;  // (ch, midi) => void
     this.onEnded = null;
-    this._workletReady = false;
+    this._destroyed = false;  // load() cancellation flag (generation counter)
     this._name = '';
     this._midiBytes = null;
     this._sf2Bytes = null;
@@ -61,6 +63,7 @@ export class ModernSpessaPlayer {
   /**
    * Prepare a song. Heavy conversions (SF2/MIDI) run synchronously here —
    * call from a user gesture; the worklet module loads once per context.
+   * Cancellable: destroy() during any await aborts the load cleanly.
    * @param {Uint8Array} kdtBytes
    * @param {Uint8Array} vabBytes
    * @param {string} name track name (for MIDI metadata)
@@ -75,14 +78,15 @@ export class ModernSpessaPlayer {
       velocityWarp: 'linear',
     });
 
-    if (!this._workletReady) {
+    if (!_workletReadyContexts.has(this.ctx)) {
       await this.ctx.audioWorklet.addModule(WORKLET_URL);
-      this._workletReady = true;
+      _workletReadyContexts.add(this.ctx);
     }
-    if (this.synth) { try { this.synth.disconnect(); } catch (e) { /* noop */ } this.synth = null; }
+    if (this._destroyed) return;
     this.synth = new WorkletSynthesizer(this.ctx, { eventsEnabled: true });
     this.synth.connect(this.master);
     await this.synth.soundBankManager.addSoundBank(this._sf2Bytes.buffer, 'main');
+    if (this._destroyed) { this._destroySynth(); return; }
 
     // note events for the visualizer (channel here is the synth channel = MIDI ch)
     this.synth.eventHandler.addEvent('noteOn', 'kdtPlayer', (e) => {
@@ -115,8 +119,9 @@ export class ModernSpessaPlayer {
   get positionSeconds() { return this.seq ? Math.max(0, this.seq.currentTime) : 0; }
   get duration() { return this.seq && this.seq.midiData ? this.seq.midiData.duration : 0; }
 
+  /** Stop playback (pause the sequencer + kill all voices). */
   stop() {
-    if (this.seq) { try { this.seq.stop(); } catch (e) { /* sequencer may refuse with no song */ } }
+    if (this.seq) { try { this.seq.pause(); } catch (e) { /* already paused */ } }
     if (this.synth) { try { this.synth.stopAll(true); } catch (e) { /* noop */ } }
   }
 
@@ -125,24 +130,37 @@ export class ModernSpessaPlayer {
     this.master.gain.value = Math.max(0, Math.min(1, v)) * GAME_SEQ_VOL;
   }
 
-  destroy() {
-    this.stop();
-    if (this.synth) { try { this.synth.disconnect(); } catch (e) { /* noop */ } }
-    this.synth = null;
+  _destroySynth() {
+    if (this.synth) {
+      try { this.synth.destroy(); } catch (e) { /* noop */ }
+      this.synth = null;
+    }
     this.seq = null;
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this.stop();
+    this._destroySynth();
+    try { this.master.disconnect(); } catch (e) { /* noop */ }
+    try { this.analyser.disconnect(); } catch (e) { /* noop */ }
   }
 }
 
 /**
  * Offline render through the SpessaSynth processor (Node-safe; no AudioWorklet
  * needed). Returns { pcm: Int16Array interleaved stereo, sampleRate }.
+ * The render yields to the event loop every ~0.5 s of audio (onYield) so the
+ * UI can paint progress.
  * @param {Uint8Array} kdtBytes
  * @param {Uint8Array} vabBytes
  * @param {object} layerConfig
  * @param {number} seconds
  * @param {(progress: number) => void} [onProgress]
+ * @param {string} [name]
+ * @param {() => Promise<void>} [onYield] async hook for UI responsiveness
  */
-export async function renderModernOffline(kdtBytes, vabBytes, layerConfig, seconds, onProgress, name = 'KDT') {
+export async function renderModernOffline(kdtBytes, vabBytes, layerConfig, seconds, onProgress, name = 'KDT', onYield = null) {
   const sf2 = exportSf2(vabBytes, { name });
   const midi = exportMidi(kdtBytes, {
     tempoMode: 'game',
@@ -166,12 +184,18 @@ export async function renderModernOffline(kdtBytes, vabBytes, layerConfig, secon
   const L = new Float32Array(n), R = new Float32Array(n);
   const seqVolGain = GAME_SEQ_VOL; // game loudness (see header)
   let filled = 0;
+  let sinceYield = 0;
   while (filled < n) {
     seq.processTick();
     const sz = Math.min(128, n - filled);
     synth.process(L, R, filled, sz);
     filled += sz;
+    sinceYield += sz;
     if (onProgress && (filled & 0x3FFF) === 0) onProgress(filled / n);
+    if (onYield && sinceYield >= sampleRate / 2) { // yield every ~0.5 s
+      sinceYield = 0;
+      await onYield();
+    }
   }
   synth.stopAll(true);
 
