@@ -1874,3 +1874,27 @@ REMAINING (session 7 continuation):
 - Browser E2E update+run for the new features (rename/persistence/playlists/seek speed/loop/ambient/zoom) — agent transport failed 3x; retry.
 - Visual audit refresh; rapid-next.sh re-run.
 - Agents B (app audit) and C (tests audit) — transport failed; retry.
+
+### Session 7 close-out (main agent, context limit reached)
+
+PUSHED and validated (see implementation log above): ambient VAB path, game-exact loop
+streaming, seek/render perf, IndexedDB library (multi-playlists, rename infrastructure,
+refcounted deletion), viz zoom, copy cleanup, 6/6 new goldens + 40/40 regression + all
+node suites; browser smoke (playwright): 0 page errors; play click → audio advancing in
+~50 ms (was 10-15 s); seek instant within frontier; loop-on streams without deadlock
+(agent A's CRITICAL gate fix verified live); zoom while playing never pauses; reload
+restores tracks from IndexedDB; lone MAP302.VAB drop = exactly ONE playing ambient track.
+
+UNRESOLVED (next session MUST pick these up):
+1. Rename UI: the delegated dblclick handler is in place (main.js wireRenameDelegate)
+   but the automated playwright dblclick did NOT open the inline editor (no page error;
+   cause undetermined — possibly the dblclick being swallowed by the draggable row, or
+   an actionability/stale-DOM issue in the test itself). The rename LOGIC (library.rename
+   Track, stem-preserving) is implemented but UNVERIFIED end-to-end. Investigate with a
+   real browser interaction; also verify persistence of the new name across reload.
+2. tests/browser/e2e_playwright.py + visual_audit.py are still written for the OLD
+   architecture — update + run for the new features (use /tmp/smoke.py as the starting
+   skeleton; it covers drop/play/seek/loop/zoom/persistence/ambient).
+3. Agents B (app/player/library audit) and C (tests audit) never ran — the Task tool
+   transport failed repeatedly. RE-RUN the full audit loop per the commandments.
+4. rapid-next.sh not re-run this session.

@@ -160,6 +160,7 @@ function trackRowClass(t) {
 
 function renderPlaylist() {
   const el = $('#playlist');
+  wireRenameDelegate();
   // an inline rename is open — rebuilding the list would destroy its input
   if (el.querySelector('.renaming')) return;
   const tracks = playlistTracks();
@@ -187,10 +188,7 @@ function renderPlaylist() {
       select(t.id);
       playFrom(0);
     });
-    row.addEventListener('dblclick', (e) => {
-      if (e.target.classList.contains('tdel')) return;
-      startRename(row, t);
-    });
+
     row.addEventListener('dragstart', (e) => {
       if (e.dataTransfer.files && e.dataTransfer.files.length) return;
       e.dataTransfer.setData('text/plain', String(t.id));
@@ -212,6 +210,21 @@ function renderPlaylist() {
       }
     });
     el.appendChild(row);
+  });
+}
+
+// dblclick-to-rename is DELEGATED (the row elements are rebuilt on every
+// renderPlaylist; a per-row listener dies with the node it was attached to)
+function wireRenameDelegate() {
+  const el = $('#playlist');
+  if (el.__renameDelegate) return;
+  el.__renameDelegate = true;
+  el.addEventListener('dblclick', (e) => {
+    const rowEl = e.target.closest ? e.target.closest('.track') : null;
+    if (!rowEl || (e.target.closest && e.target.closest('.tdel'))) return;
+    if (rowEl.querySelector('.renaming')) return;
+    const rec = state.lib.files.get(rowEl.dataset.id);
+    if (rec) startRename(rowEl, rec);
   });
 }
 
