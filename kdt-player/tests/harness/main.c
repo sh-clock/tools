@@ -248,7 +248,7 @@ static int run_kdt_finite(int argc, char **argv)
     if (SdVabTransBody(vab + vh_size, vab_id) < 0) { fprintf(stderr, "SdVabTransBody failed\n"); return 1; }
     if (SdSeqOpen((s32 *)kdt, 3) < 0) { fprintf(stderr, "SdSeqOpen failed\n"); return 1; }
     SdSeqPlay(0, 1, 0);
-    SdSeqSetVol(0, (40 * 127) >> 7, (40 * 127) >> 7);
+    SdSeqSetVol(0, (40 * 128) >> 7, (40 * 128) >> 7);
 
     u32 prev_loc[32];
     for (int i = 0; i < 32; i++) prev_loc[i] = smf_song[0].tracks_0[i].mf_data_loc_0;
@@ -298,7 +298,7 @@ static int ambient_key_on(s32 vab_id, KeyedTone *keyed, int max_keyed)
     SD_VAB_H *vh = vab_h[vab_id].vh_addr_4;
     int n = 0;
     int c = 0;
-    const int voll = (127 * 127) >> 7;   /* Sd_SfxPlay full-volume path */
+    const int voll = (127 * 128) >> 7;   /* Sd_SfxPlay full-volume path; globalVolumeSe 128 (retail defaults, agent D D1) */
     for (int prog = 0; prog < 128 && prog < vh->vab_h.ps; prog++) {
         ProgAtr *p = &vh->vab_prog[prog];
         if (p->tones == 0) continue;
@@ -367,9 +367,17 @@ static int run_ambient(int argc, char **argv)
     s64 cap = (s64)(seconds * 33868800.0);
     size_t silent_steps = 0, tail_steps = 0;
     const size_t STEP_FRAMES = 1470;
+    /* frame-exact loop-on cap: step until the FRAME count reaches the target,
+     * then trim to it — matches the JS maxFrames semantics (agent C C1: the
+     * step_end>cap break quantized the golden one step short) */
+    const size_t target_frames = (size_t)(seconds * 44100.0);
     for (;;) {
+        if (loopon && g_spu.out_len / 2 >= target_frames) break;
         s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
-        if (step_end > cap) break;
+        /* loop-on: the frame-exact check above owns termination (the sysclk
+         * cap would break one step early); cap stays as a safety bound */
+        if (step_end > cap && !loopon) break;
+        if (step_end > cap + (s64)STEP_FRAMES * 768 * 2) break; /* safety */
         while ((s64)((tick_n + 1) * SYSCLK_PER_SEQ_TICK) <= step_end)
             harness_tick(&tick_n, &timer_sync, NULL, 0x7F, 0);
         g_spu.sim_time = step_end;
@@ -488,8 +496,9 @@ int main(int argc, char **argv)
 
     /* ===== play (func_80046A70 equivalent) ===== */
     SdSeqPlay(0, 1, 0);
-    /* Sd_BgmVolumeSet(40,40) → SdSeqSetVol(0, (40*127)>>7, (40*127)>>7) = (39,39) */
-    SdSeqSetVol(0, (40 * 127) >> 7, (40 * 127) >> 7);
+    /* Sd_BgmVolumeSet(40,40) → SdSeqSetVol(0, (40*128)>>7, (40*128)>>7) = (40,40):
+     retail-default globals 128 (KCET-logo Settings_RestoreDefaults; agent D D1) */
+    SdSeqSetVol(0, (40 * 128) >> 7, (40 * 128) >> 7);
 
     /* ===== run the RCNT2 timeline ===== */
     s64 end_time = (s64)(seconds * 33868800.0);

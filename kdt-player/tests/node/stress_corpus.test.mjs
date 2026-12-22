@@ -52,6 +52,14 @@ for (const kdtName of kdts) {
       for (let i = 0; i < r.pcm.length; i += 97) {   // sparse NaN sweep (prime stride)
         assert.ok(Number.isFinite(r.pcm[i]), `NaN at ${i}`);
       }
+      // C11: NON-SILENT — the render must actually contain audio (an
+      // all-zeros PCM passed every previous check)
+      let peak = 0;
+      for (let i = 0; i < r.pcm.length; i += 97) {
+        const a = Math.abs(r.pcm[i]);
+        if (a > peak) peak = a;
+      }
+      assert.ok(peak > 0.01, `output is silent (peak ${peak})`);
     }
     const strip = (evs) => evs.filter(e => e.t === 'on' || e.t === 'off')
       .map(e => e.t === 'on' ? `on ${e.vo} ${e.chan} ${e.note} ${e.volL},${e.volR} ${e.time.toFixed(6)}` : `off ${e.chan} ${e.note} ${e.time.toFixed(6)}`)

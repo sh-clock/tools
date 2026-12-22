@@ -193,17 +193,24 @@ def main():
         page.wait_for_timeout(300)
 
         # ---------------- zoom while playing (session 7) ----------------
+        # analytic window introspection (a broken zoom that draws an unzoomed
+        # canvas would pass the pixel checks alone — agent C C8)
+        w0 = page.evaluate("() => window.__viz._window()")
         page.click('#zoomIn')
         page.wait_for_timeout(300)
         page.click('#zoomIn')
         page.wait_for_timeout(300)
+        w1 = page.evaluate("() => window.__viz._window()")
         zoomed = page.evaluate(JS_CANVAS_AUDIT)
         results['playing_zoomed'] = zoomed
+        results['zoom_window'] = {'before': w0, 'after': w1}
         page.screenshot(path=str(SHOTS / 'f-zoomed-full.png'), full_page=True)
         page.click('#zoomFit')
         page.wait_for_timeout(300)
+        w2 = page.evaluate("() => window.__viz._window()")
         fit = page.evaluate(JS_CANVAS_AUDIT)
         results['playing_zoomfit'] = fit
+        results['zoomfit_window'] = w2
 
         browser.close()
     httpd.shutdown()
@@ -237,7 +244,7 @@ def main():
     ok.append(('playing: spans loaded', p['state']['spans'] > 100, p['state']['spans']))
     ok.append(('playing: snapshots loaded', p['state']['snapshots'] > 100, p['state']['snapshots']))
     # (b) voice meters
-    ok.append(('playing: >=4 voice columns lit', p['voices']['noteCols'] >= 4 or count_voice_cols(p['voices']) >= 4, p['voices']['noteCols']))
+    ok.append(('playing: >=4 voice columns lit', p['voices']['noteCols'] >= 4, p['voices']['noteCols']))
     ok.append(('playing: voice meters colored px', p['voices']['nonbg'] > 30, p['voices']['nonbg']))
     # (c) spectrum
     ok.append(('playing: analyser attached', p['state']['analyser'], p['state']['analyser']))
@@ -250,6 +257,9 @@ def main():
     # zoom (session 7): zoomed view still draws a playhead + notes and keeps
     # playing; zoomFit restores the whole-song playhead position
     z, f = results['playing_zoomed'], results['playing_zoomfit']
+    zw = results['zoom_window']
+    ok.append(('zoomed: window span SHRANK (analytic)', zw['after']['span'] < 0.5 * zw['before']['span'], (zw['before']['span'], zw['after']['span'])))
+    ok.append(('zoomFit: window span restored (analytic)', abs(results['zoomfit_window']['span'] - zw['before']['span']) < 1e-6, results['zoomfit_window']['span']))
     ok.append(('zoomed: still playing', z['state']['playing'], z['state']['playing']))
     ok.append(('zoomed: playhead drawn', z['roll']['phColN'] > 0.5 * z['roll']['h'], z['roll']['phColN']))
     ok.append(('zoomed: notes still drawn', z['roll']['noteCols'] > 20, z['roll']['noteCols']))

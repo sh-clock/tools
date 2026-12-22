@@ -1960,3 +1960,576 @@ SUITES AT HEAD 55b8ac4: e2e ALL PASS (30 checks) · visual_audit 22/22 · rapid-
 
 REMAINING: agents B (app) / C (tests) audits (below), stress re-run, VLM screenshot
 review, then close the session.
+
+### AUDIT AGENT D (session 7 continuation, accuracy) — 2026-12-22
+
+REPORT ONLY (nothing committed). Task: re-derive every session-7 accuracy claim
+from the decomp at ref/silent-hill-decomp (NOT from the WORKLOG's own citations)
+and check the audio-path research for completeness. All file:line evidence below
+was read personally in this audit. Live re-verification: `compare.js --extra`
+**6/6 PASS** re-run at HEAD (B2_full 83.0s · C_full 110.8s · T_full 96.2s ·
+B2_loopon 170.05s · MAP302_amb 17.03s · MAP302_loopon 60.05s — all byte-identical
+to the C harness), and `diff` of tests/harness/libsd/{smf_io,smf_main,smf_mid,
+smf_snd}.c + smf_tables.h vs src/bodyprog/libsd/ is EMPTY — the C reference is
+literally the game's driver source, so JS↔harness byte-identity ⇒ JS↔driver
+identity for everything the harness exercises.
+
+#### 1. Game audio-path inventory (exhaustive, src/ greps for SpuSetKey/
+SpuSetKeyOnWithAttr/SdUtKeyOn*/SdVoKeyOn*/SdVbKeyOn/Sd_Xa*/SdSetSerialAttr/
+SdSetSerialVol/SdSetMVol/SdUtSetReverbDepth/Sd_SetReverbDepth/SpuSetReverb/
+SdSetMono/SdSetStereo/CdMix/SpuSetIRQ/noise/PMON + a game-side API histogram)
+
+- SPU voices, sequenced (KDT/SMF): smf_io.c key_on (SpuSetKeyOnWithAttr @1181),
+  key_off/auto-keyoff, control_change/pitch/vibrato — driver-internal; the player
+  ports the driver verbatim (byte-identity proven). ✅ replicated.
+- SPU voices, SFX one-shots: SD_Call case 5/6 → Sd_SfxPlay(task, 0, 0)
+  (sd_call.c:122-125); positional variants Sfx_WithFlagsPlay/WithPitchPlay/
+  WithFalloffAndPitchPlay (sfx.c:151-296, incl. `~vol` inverse-volume convention
+  and Sfx_DistanceAttenuatedVolumeGet) → SdVoKeyOn / SdUtKeyOn / SdUtKeyOnV;
+  radio loops use FIXED voices 22/23 via SdUtKeyOnV (sd_call.c:455-470 — BASE.VAB
+  sounds, g_Vab_InfoTable[41/42], not ambient); Sd_SfxAttributesUpdate does live
+  SpuSetVoiceAttr pitch/vol updates (sd_call.c:502-592). Player: the ambient path
+  ports SdVoKeyOn/SdUtKeyOnV/SdVoKeyOff verbatim and uses the full-volume
+  Sd_SfxPlay form (documented preview policy — see D5). ✅ replicated where
+  relevant; per-event positional volumes are game logic, not bank playback.
+- CD-XA streaming (voice lines AND the ending credits songs): SD_Call cases
+  16-22 → Sd_XaAudioPlayTaskAdd → Sd_XaAudioPlay state machine (sd_call.c:853-980:
+  CdlSetmode RT|SF, CdlSetfilter file/chan from gSDXATable, CdlSeekL/CdlReadN,
+  SdSetSerialAttr(0,0,1), Sd_XaVolumeSet → SdSetSerialVol(0, L<<8, R<<8)); XA
+  preload (982-1078) and stop-with-fade (1088-1142). ✅ correctly NOT replicated
+  (impossible from VAB — see §5) but NOT user-facing documented (finding D-doc).
+- Reverb: SdUtSetReverbType(1) + SpuClearReverbWorkArea + SdUtReverbOn +
+  SdUtSetReverbDepth(depth,depth) (= depth<<8 into vLOUT/vROUT, smf_snd.c:1129-
+  1138); per-voice reverb enable = VagAtr.mode bit 2 (smf_snd.c:1520-1527 and
+  smf_io.c:1186-1216). Depth is changed ONLY by the ambient VAB loader for tasks
+  170..204 (sd_call.c:1313-1321) — BGM/KDT path never touches it (init 20,20,
+  sd_call.c:332-334). ✅ replicated exactly (engine.js load/init 20, ambient.js
+  depths, spu.js reverb; byte-identity).
+- Main volume: SdSetMVol(127,127) at init (sd_call.c:365, smf_snd.c:499-510 →
+  mvol=voll<<7, mode 0); mute fade (SD_Call 3/4 → globalVolumeGame ±1/16/1/32 →
+  SdSetMVol, sd_call.c:1800-1825) is PAUSE-SCREEN only (game_sys_states.c:297-323).
+  ✅ init replicated; mute fade N/A for playback.
+- Mono/stereo: SD_Call 1/2 → Sd_AudioSystemSet (sd_call.c:265-304) → SdSetMono/
+  SdSetStereo (sd_mono_st_flag folds L/R in SdUtKeyOnV smf_snd.c:1503-1508) +
+  CdMix (CD-domain). Driven by the options setting (settings_reset.c:12). Player
+  hardcodes stereo = the default. ✅ (options-dependent; see D6).
+- Serial/CD mixing: SdSetSerialAttr / SdSetSerialVol (smf_snd.c:440-497) — used
+  only for XA/CD input volume+reverb. ✅ correctly omitted (no CD input exists in
+  the SPU model; harness main.c:474 documents the same omission).
+- BGM volume chain: SdSeqSetVol via Sd_BgmVolumeSet; volumeBgm 40 default / 24
+  during XA (sd_call.c:865) / restored 40 (1132); fade tasks 22/23 (SD_BranchCTRL
+  232-240, Sd_BgmStop 739-755); CC7 layer model via SdSetMidiVol (§4). ✅
+  replicated at steady state — EXCEPT the globalVolume 127-vs-128 issue (D1).
+- Sequence master volume CC 0x1E (smf_io.c:1670-1673 midi_master_vol +
+  seq_master_vol_set) — driver-internal, ported verbatim. ✅
+- SpuSetIRQ, noise generator, pitch modulation: ZERO callers anywhere in game
+  src/ (grep). Nothing to replicate; harness comment (main.c:453) matches. ✅
+- Boot: main.c:102 SpuInit() → SD_Init (sd_call.c:306-320) → SD_InitStruct
+  (322-379). Engine.load replicates every SPU-domain call; omitted calls are
+  CD/serial-domain or nullsubs (SdSetTableSize smf_snd.c:406; SdStart = RCNT2
+  timer start, a structural no-op in the manual-tick model; CdMix/CdlSetmode).
+  ✅ (harness calls SdStart anyway — byte-identity proves it has no effect).
+
+MISSED paths affecting audible output for KDT+VAB BGM, ambient VAB, or SFX
+preview: **none beyond D1**. Everything else is options-state (mono, user
+volumes), game-state context (pause mute, menu/duck fades, XA ducking), or
+CD/XA-domain.
+
+#### 2. Ambient key-on chain (engine.js AmbientEngine + libsd.js ports vs
+smf_snd.c 1217-1332/1371-1537, sd_call.c 406-475 + SD_Init/SD_InitStruct
+305-379, harness main.c ambient path) — every arithmetic line
+
+- SdVoKeyOn (smf_snd.c:1217-1295 vs libsd.js:2279-2312): prog=vab_pro&0x7F,
+  vabid=>>8, note=pitch>>8, tones-count c loop, vag_atr[(c*16)+tone] indexing
+  quirk, vag==0/min>note/max<note skip, voice allocation (first SpuGetKeyStatus
+  ==SPU_OFF, else first stat_16==0 port, > sd_reserved_voice-1 → -1),
+  delegation SdUtKeyOnV(vc, vabid, prog, tone, note, pitch&0xFF, voll, volr),
+  return vc (0 when tones==0 — the C's uninitialized-vc UB, JS deterministic 0,
+  agent-A A8). ✅ verbatim.
+- SdUtKeyOnV (smf_snd.c:1371-1537 vs libsd.js:2314-2425): tone>=0x10/prog>=0x80/
+  note>=0x80 gate; (reserved-1)<vo → -1; note_base/note_value; vag_atr[(prog*16)+
+  tone] (the OTHER indexing quirk — both preserved); vag==0 → -1 (JS also clears
+  sd_int_flag — A6, unobservable: no reader); min/max gate; rr_off(vo) + do-while
+  SpuSetKey(0)/SpuGetKeyStatus until 2||0; VAG offset table (u16 LE at
+  (ps<<9)+0x820, sum i<vag, ×8); mask 0x7019F; volmode 0; addr=vb_start+offset;
+  adsr1/adsr2 raw + port copies; a_mode=!(adsr1&0x80)?1:5; loop_addr=addr (=VAG
+  start → SPU loops forever on the VAG's own end/repeat flags — the "one key-on
+  loops" claim ✅); all smf_port field writes incl. midi_ch_3=0x20; pan
+  =(vab.mpan_1B+ppan+tpan)-0x80 clamp [0,0x7F]; master_vol_temp=(mvol*pvol*tvol)>>7;
+  volume_scale=2 pan law incl. the (0x40-(pan&0x3F)) branch; ×mvol>>7; (l*voll)>>7
+  / (r*volr)>>7; mono fold; pitch=Note2Pitch(note,fine,center,shift); the
+  SpuGetKeyStatus(spu_ch_tbl[vo]==1) wait quirk (JS `=== 1 ? 1 : 0` — exact);
+  reverb-voice per mode bit 2. ✅ verbatim, no divergence found.
+- SdVoKeyOff (smf_snd.c:1297-1332 vs libsd.js:2427-2446): match predicate
+  (stat!=0 && midi_ch==0x20 && note==pitch>>8 && vab_id && prog), port clears,
+  final SpuSetKey(0, voices). JS does adsr_set+SpuSetKey once per voice vs the
+  C's doubled pair — idempotent (A7), goldens byte-identical. ✅.
+- Sd_SfxPlay full-volume path (sd_call.c:406-500): volumeSe=127 (set ONLY by
+  Sd_AudioSystemSet, sd_call.c:284/300 — nothing else ever writes it), targetVol
+  =127+volumeMin, vol=0/balance=0 leave it unchanged, Sd_SeVolumeGet(127)=
+  Q7_MULT(127, globalVolumeSe). With SD_Init's globalVolumeSe=127 → (127*127)>>7
+  = **126** = the harness ambient_key_on voll (main.c:301) = AmbientEngine
+  voll (engine.js:332). ✅ consistent — but see D1: retail default globalVolumeSe
+  is 128 → 127.
+- AmbientEngine.load == harness_boot + run_ambient (main.c:171-189, 330-352):
+  SD_Init/SD_InitStruct SPU-domain sequence, SdVabOpenHeadSticky(vab, **2,
+  0x27630**) (= AudioType_Ambient × D_800A9FDC[2], sd_call.h:101, sd_dat.c:15-17,
+  applied by Sd_VabLoad via SdVabOpenHeadSticky(g_Sd_VabBuffers[type], type,
+  D_800A9FDC[type]) sd_call.c:1428), SdVabTransBody, depth guard, tick loop
+  (midi_smf_main + midi_vsync/SdAutoKeyOffCheck every 12 — sd_keyoff_mode=0 so
+  sustained voices are never auto-keyed-off), wrap detection (C prev_addr!=0 ≡
+  JS _prevAddrFill), keyOffAll == the SdVoKeyOff chain. ✅ line-for-line.
+  INFO: the game applies the reverb depth BEFORE the VAB open (AudioLoadState_
+  Reset sd_call.c:1313-1321 → Stop → … → OpenHeadSticky), the JS/harness after
+  TransBody — zero audible difference (no samples rendered in between; depth
+  registers only). Also INFO: keyOnAudible hardcodes `> 23` where C uses
+  sd_reserved_voice-1 (A9; equivalent after SdSetReservedVoice(24)).
+
+#### 3. Tables (ambient.js vs sd_dat.c + audio_data.USA.inc) — all re-derived
+
+- SD_REVERB_DEPTHS: verbatim g_Sd_ReverbDepths (sd_dat.c:31-37), 36 values. ✅
+- Task numbering: Sd_VabLoad uses &g_AudioData[task-160] (sd_call.c:1296) →
+  task = 160 + row index. ✅ All rows re-counted in audio_data.USA.inc: BASE row0
+  (task 160, BaseAudio), COATION 161 / FIRST 162 (Ambient), DRILL..SAW 163-169
+  (Weapon), MEP000..MAP001_2 rows 10-44 → tasks 170-204 (Ambient). AMBIENT_FILES
+  has **37 entries** (COATION, FIRST + 35 with depths) — every task AND every
+  depth index (task-170) verified correct, incl. MAP302 row 22 → task 182 →
+  g_Sd_ReverbDepths[12]=60 ✅. (Doc nit D2: WORKLOG says "36 AMBIENT_FILES
+  entries" — it's 37; 36 is the depth-array length.)
+- vab ids: AudioType_BaseAudio=0/Weapon=1/Ambient=2/MusicKeys=3 (sd_call.h:96-103)
+  ✅; SPU addrs D_800A9FDC={0x1010,0x21490,0x27630,0x58F50} (sd_dat.c:15-17) ✅;
+  BGM VAB = type 3 @ 0x58F50 (B2.VAB is row 47, task 34+173=207, typeIdx 3) ✅.
+- ambienceIdx → task: g_AmbienceTaskLoad[17]=182 (song_control.c:38-44) and
+  map3_s02/header.c:38 `.ambienceIdx = 17` → task 182 → MAP302.VAB, depth 60. ✅
+  COATION/FIRST (161/162) correctly depth:null (outside the loader's 170..204
+  window); BASE/Weapon rows correctly excluded from the ambient table. ✅
+- map3_s02 keys only Sfx_WithFlagsPlay(Sfx_Unk1523, …) one-shots
+  (map3_s02_2.c:127, 416, 426 — event state-machine steps) — NO continuous keyed
+  room tone ✅ (claim confirmed). Sfx_Unk1523 = g_Vab_InfoTable[243]
+  (sd_dat.c:1059): ambient VAB 2, prog 0, tone 4, note 52, volumeMin 0 — i.e.
+  the in-game MAP302 content is ONE tone keyed as event one-shots at
+  position-attenuated volume (Q8(0.5f) → ~64/127 at the source), not the whole
+  bank. The player's "key every audible tone at voll=126" is a documented
+  PREVIEW policy (engine.js/fulltrack.js headers) — correct as such (D5).
+
+#### 4. BGM start-up + layer model (main.js renderKey/LayerConfig/SONG_LAYER_CHANNELS
+vs song_control.c + sd_dat.c + bgm_update.c + sd_call.c)
+
+- g_BgmTaskLoad[4]=34 (song_control.c:14-20) → Sd_KdtLoad uses g_AudioData[54+
+  task]=row 88=B2.KDT (audio_data.USA.inc) ✅; the paired VAB via SD_Call(task+
+  173)=207 → row 47=B2.VAB, type MusicKeys @0x58F50 ✅. Sd_BgmSet → SD_Call(
+  g_BgmTaskLoad[bgmIdx]) song_control.c:119 ✅. func_80046A70 (sd_call.c:720-731):
+  SdSeqPlay(0,1,0) + volumeBgm=40 + Sd_BgmVolumeSet(40,40) ✅ (JS KdtEngine.play
+  mirrors; harness main.c:490-492 the same).
+- g_BgmChannelSetTask[4]=SD_TASK_CHANNEL_SET(3)=0x303 (song_control.c:25) →
+  Sd_SetupBgmMidiChannels → midiChannelsVolTask=0x303 → Sd_MidiChannelsVolumeSet
+  casts (u8) → row 3 = {0,2,2,2,2,2,1,1,1,0,…} (sd_dat.c:43) ⇒ layer 1 = MIDI
+  ch 6-8, layer 2 = ch 1-5, layer 0 = never overridden ✅ exactly the WORKLOG
+  claim. SONG_LAYER_CHANNELS (layers.js:17-59) is verbatim g_Sd_SongLayerChannels
+  ✅. CAVEAT (D4): "song N → row N-1" only holds for bgmIdx 2..14; the general
+  rule — which layers.js implements (SONG_NAME_TO_SET, name → alphabetical
+  position) and g_BgmChannelSetTask encodes (idx15 H2→SET(15), idx38 H→SET(14),
+  idx41 UFO→SET(32)) — is set == alphabetical position of the song. The app is
+  right; only the shorthand is sloppy.
+- CC7 127/0 steady state ✅ re-derived: Bgm_LayersUpdate (bgm_update.c:119-352):
+  layer fades → steady state layerVols=4096; bgmChannelVols[i] =
+  Q12_MULT_PRECISE(4096, Q12(0.0312f)=127)>>12 = 127, then ×limits[i](=128,
+  bgm_update.c:34)>>7 = 127; disabled → 0. Sd_MidiChannelsVolumeSet(i, vol)
+  (sd_call.c:795-822): channelIdx==0 → gSDVolConfig.volumeBgm=(vol*40)/127 (the
+  song-master/ducking input; layer-0 channels never touched); else SdSetMidiVol
+  (0, slot, vol) for every row slot whose VALUE == the layer index ⇒ per-channel
+  CC7 (smf_snd.c:1805-1808 → control_change 7). KdtEngine.tick (engine.js:157-177)
+  asserts the same steady state per tick from tick 10 = harness_tick (main.c:192-
+  212) ✅. INFO: C scans 15 slots (i<15), JS iterates 16 channels — no real row
+  uses slots ≥11, equivalent (D8).
+- SdSeqSetVol(0,39,39): see D1 — the arithmetic (Q7_MULT(40,127)=39 with
+  SD_Init's globalVolumeBgm) is correct, but retail default play uses 40.
+
+#### 5. Cutscenes (concrete functions + which paths each uses)
+
+- MapEvent_CafeCutscene (map0_s01_events.c:140, 0x800DA980 — the opening diner
+  scene): XA voice lines (Sd_XaPreLoadAudioPreTaskAdd(Sfx_XaAudio12) :300,
+  SD_Call(Sfx_XaAudio12) :305, stop SD_Call(19) :426; per-dialog-line XA via
+  Event_DisplayMapMsgWithAudio → SD_Call(audioCmds[i]), events_util.c:564-580);
+  SFX VAB key-ons (Sfx_WithFlagsPlay(Sfx_Unk1357…) :421); BGM via the normal
+  map system + fade-out SD_Call(23) :459; dialog ducking flag
+  BgmStatusFlag_VoiceDialog (events_util.c:568). Map ambience via the map header
+  ambienceIdx (Sd_AmbienceControl).
+- func_800D725C (map7_s01_2.c:219 — the Lisa cutscene, SysFlag_CutsceneActive
+  :249): BGM track change Bgm_SongChange(BgmCmd_Track4) :257 + crossfade
+  Bgm_CrossfadeToTrack :261 (bgm_utils.c:24-65 = RequestMute + SD_Call(23) fade +
+  Sd_BgmSet); XA dialog (Event_DisplayMapMsgWithAudio :274…) + preload
+  Sd_XaPreLoadAudioPreTaskAdd(Sfx_XaAudio569) :2237.
+- Credits/ending (credits.c:62-111): pure XA (preload + SD_Call(xaSfxId)); NOTE
+  the ending credits SONGS ("Killing Time"/"She"/"Esperandote", sd_dat.c:810-812
+  comments) are XA streams too, not KDTs.
+- Conclusion: cutscene audio uses ONLY the four paths already covered (BGM via
+  Bgm_SongChange/task loads, ambient VAB loads, SFX VAB key-ons incl. radio
+  fixed-voices, XA voice lines). No fifth path exists. ✅ research complete.
+- XA implementability: CONFIRMED NOT implementable from a .VAB — gSDXATable
+  entries are (xaFileIdx, sector, chan) indices into CD XA files (g_FileXaLoc
+  LBA + PREGAP, CdlSetfilter, CdlReadN; sd_call.c:853-980); the audio is CD-XA
+  ADPCM decoded by the CD controller and mixed through the SPU serial input
+  (SdSetSerialVol/SdSetSerialAttr CDMIX) — no VAG/ADPCM body for it exists in
+  any VAB. The player's exclusion is CORRECT. ✅ — but it is documented nowhere
+  user-facing (grep: zero "XA" mentions in kdt-player README/index.html/js) —
+  doc gap (see recommendations).
+
+#### 6. KDT loop semantics (libsd.js vs smf_mid.c chanmessage + midi_smf_main +
+readtrack2) — re-derived, incl. from the actual B2.KDT bytes
+
+- chanmessage (smf_mid.c:410-545 vs libsd.js:911-983): CC 0x63 (NRPN MSB) with
+  value 0x14 → KDT mode sets loop_start_flag = smf_seq_flag (=2) (line 445) and
+  control_change records nrpn_msb=0x14 (smf_io.c:1735-1737); value 0x1E →
+  loop_start_flag=1 (475); CC 6 with nrpn_msb==0x14 sets mf_loop_count=c2 for
+  ALL tracks when mf_format!=0 (511-528) — KDT files set mf_format_524=1 in
+  readheader (smf_mid.c:277), so the count propagates to every track. ✅
+- readtrack2 default branch (smf_mid.c:678 vs libsd.js:1062): chanmessage(p,
+  (ch&0xF)|0xB0, c & 0x7F, c1 & 0x7F) — BOTH the event byte and the VALUE byte
+  are masked &0x7F. B2.KDT track 1 (byte-scanned in this audit) contains exactly
+  e3/14 (CC#99 = 0x14 → snapshot), 86/7f (CC#6 = 0x7F → infinite count), and
+  e3/9e (CC#99 value byte 0x9E → masked to 0x1E → JUMP) — the "0x9E→masked 0x1E
+  jump" claim CONFIRMED, and it is a value-byte mask, not an event byte.
+- midi_smf_main (smf_mid.c:931-973 vs libsd.js:1221-1249): loop_start_flag==2 →
+  snapshot ALL tracks (loop_count=127, loop_point=data_loc, delta_wk, hosei_wk,
+  eof_wk, status_wk) + beat wk; ==1 → per-track: count!=0 ⇒ (count<127 ? count--
+  : keep) + restore loc/delta/hosei/eof/status + beat restore; **loop_count==0 →
+  NO jump** ✅; flag cleared after. count==127 (0x7F) never decrements = infinite
+  ✅. JS verbatim. B2_loopon golden 170.05 s byte-identical (re-run) ✅.
+- sd_seq_loop_mode: written by SdSeqPlay (smf_snd.c:944), ZERO readers in the
+  entire driver — INERT ✅; game always passes (0,1,0) (sd_call.c:724) ✅; BGM
+  stop = fade + SdSeqStop (Sd_BgmStop sd_call.c:739-755 → SdSeqStop smf_snd.c:
+  965-984, which resets seq vol to 127) ✅. KDT-mode snapshot/jump are batch-end
+  (per-tick) semantics, not readtrack2-internal — see D3 for the WORKLOG's stale
+  "readtrack2 sets it at 1131/1154" citation.
+
+#### FINDINGS (ordered)
+
+- **D1 · MEDIUM-LOW · REFUTED (as stated) — "the volume chain SdSeqSetVol(0,
+  39,39)" is the SD_Init-instant value, not the retail playtime value.**
+  Derivation confirmed: SD_Init sets globalVolumeBgm/Se/Xa = Q7(1.0f)-1 = 127
+  (sd_call.c:315-317), so SD_InitStruct:378 / func_80046A70:729 Sd_BgmVolumeSet
+  (40,40) → SdSeqSetVol(0, (40*127)>>7, …) = (39,39) — and the player/harness
+  use exactly that (constants.js:67, main.c:251). BUT at every moment BGM/SFX
+  actually play, the globals are 128: GameState_KcetLogo_Update Init calls
+  Settings_RestoreDefaults (b_konami.c:150) which sets config.volumeBgm =
+  config.volumeSe = Q7(1.0f) = 128 (settings_reset.c:24-25) and calls
+  Settings_ScreenAndVolUpdate (line 31) → Sd_GlobalVolumeSet(128, 128, 128)
+  (settings_reset.c:13); re-asserted at KcetLogoStateStep_FinishAfterFade
+  (b_konami.c:317) and after savegame loads (saveload.c:2595). With
+  globalVolumeBgm=128 the retail chain is Sd_BgmVolumeSet(40,40) →
+  SdSeqSetVol(0, (40*128)>>7, …) = **(40,40)** (the per-frame layer engine
+  re-derives volumeBgm=40 via Sd_MidiChannelsVolumeSet(0,127) → (127*40)/127,
+  sd_call.c:804). Audible impact: every BGM voice is scaled by sd_seq_mvoll
+  (smf_io.c:1150-1151), so the player renders BGM at 39/40 = **−2.56 %
+  (≈ −0.22 dB)** vs retail defaults; likewise Sd_SeVolumeGet(x)=(x*128)>>7=x,
+  so the SFX full-volume voll is **127, not 126** (−0.79 % per ambient voice).
+  The JS↔harness byte-identity is unaffected (both model the boot instant —
+  re-verified 6/6); this is a harness-models-boot vs retail-defaults divergence.
+  Not a wrong-note bug, but for "100 % PlayStation accuracy" it is a real,
+  constant gain error and the WORKLOG presents 39/39 as THE game chain. Fix (if
+  desired): BGM_SEQ_VOL=40 (constants.js:67), ambient voll=(127*128)>>7=127
+  (engine.js:332, harness main.c:301) + regenerate the 6 goldens; document that
+  this models default option settings (a user-lowered options volume would
+  differ, as would mono mode).
+- **D2 · INFO · doc — "ALL 36 AMBIENT_FILES entries" is 37 entries** (COATION,
+  FIRST + tasks 170-204); 36 is g_Sd_ReverbDepths' length. All 37 verified
+  correct.
+- **D3 · INFO · doc — stale citation**: session-7 research says "readtrack2 sets
+  it [mf_loop_point_4] at 1131/1154" — no loop code exists at those lines in any
+  libsd source (readtrack2 is smf_mid.c:614-684; the snapshot lives in
+  chanmessage:445 + midi_smf_main:937-944). Substance correct, citation wrong.
+- **D4 · INFO · doc — "song N uses layer row N-1"** holds only for bgmIdx 2..14;
+  the implemented rule (set == alphabetical song position via
+  g_BgmChannelSetTask) is the correct one (H idx38→14, H2 idx15→15, UFO idx41→32).
+  B2 example (bgmIdx 4 → SET(3) → row 3) ✅ correct.
+- **D5 · INFO · policy — ambient key-on set**: player keys every audible tone at
+  voll=126 full volume (documented policy); the game's MAP302 room content is
+  only Sfx_Unk1523 one-shots (prog 0, tone 4, note 52, position-attenuated
+  ~half volume). Not a miss (a standalone bank has no event script), but a
+  one-line UI/README note ("ambient tracks are all-tones previews; in-game rooms
+  trigger individual sounds") would prevent misreading it as the exact room mix.
+- **D6 · INFO — mono option** (SD_Call 1/2, sd_mono_st_flag fold in SdUtKeyOnV +
+  CdMix) exists in-game; player hardcodes stereo (the default). Options-
+  dependent; fine as-is (or expose a mono toggle later).
+- **D7 · INFO — depth ordering**: game applies the ambient reverb depth BEFORE
+  SdVabOpenHeadSticky (AudioLoadState_Reset), JS/harness after SdVabTransBody —
+  no audible difference.
+- **D8 · INFO — 15-slot vs 16-channel iteration** in the layer assert; no real
+  layer row uses slots ≥ 11. Equivalent.
+- **D-doc · LOW — XA exclusion undocumented**: correct behavior (XA is CD-
+  streamed audio absent from VAB files; ending credits songs are XA too) but
+  zero user-facing mention. Add a README/UI note.
+
+VERIFIED CORRECT (re-derived, no divergence): ambient tables & task/depth
+numbering (all 37 entries + MAP302 chain ambienceIdx 17 → task 182 → depth 60);
+vab ids + SPU addr table; the SdVoKeyOn/SdUtKeyOnV/SdVoKeyOff ports (every
+arithmetic line, both vag_atr indexing quirks, pan law, mask 0x7019F, a_mode,
+loop_addr, key-status quirks); AmbientEngine == harness ambient path; SD_Init/
+SD_InitStruct replication (omissions are CD/serial-domain or nullsubs); KDT
+loop semantics incl. the 0x9E value-byte mask and loop_count==0 no-jump;
+sd_seq_loop_mode inertness; layer model + CC7 127/0 steady state + layer-0
+authored; BGM start chain (task/VAB/addr/seqvol arithmetic); cutscene audio
+uses only the four known paths; no IRQ/noise/PMON anywhere in the game.
+
+RECOMMENDED ACTIONS (none blocking): (1) decide D1 — model retail defaults
+(40/127) and regenerate goldens, or keep boot-instant values and reword the
+WORKLOG claim to "SD_Init-time chain"; (2) fix WORKLOG doc nits D2/D3/D4;
+(3) add user-facing notes for XA exclusion and the ambient preview policy.
+
+### AUDIT AGENT C (session 7 continuation) — 2026-12-22
+
+REPORT ONLY (nothing committed). Scope: the TESTS themselves — tests/browser/
+e2e_playwright.py, tests/browser/visual_audit.py, tests/harness/main.c (ambient +
+finite modes) vs js/core/fulltrack.js + js/core/engine.js, tests/node/compare.js
+(--extra). Every file:line below read personally; every "probe" was run live in
+headless Chromium against the real page (scripts in /home/z/auditC/).
+
+BATTERY RE-RUN AT HEAD (all green, as claimed):
+- node compare.js --extra → 6/6 PASS: B2_full 7320600 samples (83.0s), C_full
+  9772560 (110.8s), T_full 8484840 (96.2s), B2_loopon 14998410 (170.05s),
+  MAP302_amb 1502340 (17.03s), MAP302_loopon 5296410 (60.05s).
+- node compare.js --all → 40/40. stress_corpus → 40 pass / 0 fail.
+  modernEngine → ALL PASSED.
+- python3 tests/browser/e2e_playwright.py → 36/36 checks PASS ("ALL browser E2E
+  tests PASSED"; B1 latency measured 0.60s). NOTE: WORKLOG says "30 checks" —
+  the suite actually emits 36 (A2 B2 C4 D4 E2 F4 G1 H4 I4 J1 K5 L1 M2).
+- python3 tests/browser/visual_audit.py → 22/22 pixel checks PASS, 0 page errors.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FINDINGS (severity · location · what the test fails to prove · strengthening)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+C1 · HIGH · compare.js:72-98 (compareRendered) — loop-on goldens are compared
+  as PREFIXES, not full lengths. Only `golden.length < out.length` fails
+  ("golden truncated"); when the JS render is SHORTER the loop silently
+  compares out.length samples and PASSes. CONCRETE INSTANCE (not hypothetical):
+  golden B2_loopon.wav = 14,999,292 samples = exactly 170.06s, golden
+  MAP302_loopon.wav = 5,300,820 = exactly 60.10s, while compare.js renders
+  maxSeconds 170.05/60.05 → 14,998,410/5,296,410. I reproduced both goldens
+  byte-identically with the harness: `kdt_ref B2.KDT B2.VAB 170.06 out` and
+  `kdt_ref --ambient MAP302.VAB 60.1 out --depth 60 --loopon` — i.e. the
+  goldens were generated with 170.06/60.1, the JS renders 170.05/60.05, and the
+  441/2205-frame mismatch is invisible. The WORKLOG claim "B2_loopon …
+  byte-identical" is prefix-identity over 99.994% of the golden; the last
+  10ms/50ms of each golden is never compared. A JS regression that shortens
+  the stream by ≤441/2205 frames — or a mistyped maxSeconds — passes silently.
+  FIX: (a) `if (out.length !== golden.length) return {ok:false, reason:'length
+  mismatch …'}` in compareRendered; (b) regenerate the two loop-on goldens at
+  170.05/60.05 (or align compare.js to the golden seconds — pick one source of
+  truth). The four finite goldens DO match exactly (7320600/9772560/8484840/
+  1502340 == jsLen), so only the loop-on pair needs regenerating.
+
+C2 · HIGH · e2e_playwright.py (whole suite) — NOTHING proves audio is AUDIBLE.
+  positionSeconds is derived from the AudioContext clock + start position
+  (player.js:54-58), and every section asserts flags + that number: B1
+  (208-219), C1-C4, H2-H4, I3-I4, J. A browser-only silence regression (gain
+  node stuck at 0, chunk-copy bug writing zeros into AudioBuffers, sources
+  scheduled with the wrong buffer) passes the ENTIRE e2e suite — playing=true,
+  pos advances, onended still fires. The only real audibility evidence in the
+  battery is indirect: visual_audit's spectrum check (bars need non-zero
+  getByteFrequencyData; zero-height bars draw nothing, visualizer.js:363-368)
+  — and that covers ONLY the B2 KDT path. PROBE (live): analyser spectrum-sum
+  12313 while B2 plays, 3030 while MAP302 ambient plays — a one-line
+  `getByteFrequencyData`-sum > threshold check is cheap and reliable in both
+  cases. FIX: add audibility checks to e2e B (KDT) and I (ambient); optionally
+  an AnalyserNode RMS check at J (audio continuity across zoom, not just
+  player.playing).
+
+C3 · HIGH · e2e (coverage gap) — the session-7 FLAGSHIP seek behavior is
+  untested: seek/keyboard-jump BEYOND the render frontier ("buffering…" →
+  pendingSeek → resume when the frontier arrives; main.js:476-484, 1039-1042,
+  1154-1161), and the retention-window seek-behind path (seekFloorSeconds,
+  ArrowLeft clamp at main.js:1164; slider floor mapping main.js:1034-1035).
+  C1 seeks only within a COMPLETED render; H/I never seek. PROBE (live): loop
+  ON, pos 2.71 / frontier 4.2 → ArrowRight → pendingSeek=339838 frames →
+  resumed at pos 7.71, playing — the path WORKS, it just has zero coverage
+  (and the "buffering…" status text is transient — onProgress overwrites it —
+  so a test should assert state.pendingSeek, not the status string).
+
+C4 · MEDIUM-HIGH · e2e:349-359 (G1) — near-tautology. `check(True, 'G1:
+  rapid next during render settles', str(g))` can only fail by the 240s
+  timeout; the collected state g={name,dur,pos} is DETAIL-ONLY, never
+  asserted. A supersede bug that settles on the wrong track or a wrong
+  duration passes. (Current run happened to settle on 'T' 96.2s — correct but
+  unproven.) FIX: assert the final track name and |dur - its golden| < 0.5.
+
+C5 · MEDIUM · e2e:387-392 (H4) — "loop OFF returns to the finite render" is
+  proven only by `player.complete` within 180s; the duration is printed but
+  NOT asserted. A wrong finite length (e.g. the F2-style concatenation, or a
+  stale ∞ stream ending at the 480s cap) passes. FIX: assert
+  abs(dur - GOLDEN['B2']) < 0.5. Same pattern at H2 (369-376): '∞' total is
+  collected into h['total'] but not asserted.
+
+C6 · MEDIUM · e2e:453-481 (K3) — `not k1['playing']` is vacuous: section K
+  starts by PAUSING (line 454), so playlist-switch-during-ACTIVE-playback
+  (stop? position preserved?) is untested while the label says "stops
+  playback". FIX: switch playlists while playing and assert the stop (and
+  whatever position policy is intended).
+
+C7 · MEDIUM · e2e (coverage gaps — each verified WORKING live by probe, so
+  these are gaps, not hidden bugs):
+  - Mode switch (hw↔modern) mid-playback with position preservation
+    (main.js:1092-1105 → rerenderIfLoaded → pendingRestore): probe preserved
+    7.71→8.26s (loop-on stream) and 40→40s (finite, paused). No test.
+  - Volume control #volMaster: probe gain 0.1, analyser sum 12313→5167,
+    meta persisted. No test (also untested: persistence across reload).
+  - Rename→layer-mapping preservation (session-7 directive "rename must not
+    change the layer mapping"): probe after renaming B2→'Zzz Unknown':
+    stem stayed 'B2', currentSet 3, layer panel 3 rows. E1/E2 only check the
+    NAME persists — the mapping is never asserted.
+  - Exports after session-7: no browser test clicks #btnExport at all (the
+    finite loop-off export path doExport→exportKeyFor, ambient export, export
+    while loop is ON). Node suites cover the encoders standalone only.
+  - Rename while a render is in flight; drop files onto a specific ROW
+    (main.js:207-212); reject paths (lone .KDT, garbage file, unknown lone
+    VAB → "not a known ambient bank"); .VH/.VB split-bank pairing; repeat
+    one/all + shuffle; prev/next wrap.
+  - The 480s loop-cap graceful tail (capKeyOff, fulltrack.js:152-155,
+    main.js:399 — the A5 fix): covered NOWHERE — no e2e case, no Node case,
+    and the C harness has no equivalent mode at all (see C13).
+  - The 90s retention window (RETAIN_SECONDS, player.js:21,256-272):
+    nothing plays >90s in any test, so trimming + seek-behind-after-trim is
+    unproven.
+
+C8 · MEDIUM-HIGH · visual_audit.py:195-206, 250-258 (zoom phase) — the zoom
+  phase CANNOT FAIL when zoom is broken. All four zoom checks ('still
+  playing', 'playhead drawn', 'notes still drawn' >20 cols, 'zoomFit playhead
+  back at whole-song x') pass on an UNZOOMED canvas. PROBE (live): zoomIn×2
+  works (window 50.13s→20.36s, canvas pixel-hash changed) but noteCols stayed
+  ~650 (649 unzoomed vs 690 zoomed — statistically indistinguishable), so the
+  notes-cols check proves nothing about zooming. The zoomFit x-check has power
+  in exactly ONE direction (zoom worked but zoomFit didn't restore); if the
+  zoom BUTTONS are dead the whole phase is green. FIX: introspect
+  window.__viz._window()/zoomSpan before/after zoomIn and assert the span
+  narrowed (and t0 clamped), or diff canvas pixel hashes; add a zoomed-phase
+  playhead x-check against (pos - t0)/span.
+
+C9 · MEDIUM · visual_audit.py:240 + 270-271 — literal tautology:
+  `p['voices']['noteCols'] >= 4 or count_voice_cols(p['voices']) >= 4` where
+  count_voice_cols() returns v['noteCols'] — the second disjunct is identical
+  to the first (dead copy-paste). The check is really just noteCols >= 4.
+
+C10 · MEDIUM · visual_audit.py:232-235 (playhead ±0.02) — this is a
+  CONSISTENCY check, not a window-mapping correctness check: it verifies
+  drawn-playhead-fraction == player pos/duration, so it catches a wrong
+  window ONLY when the playhead lands outside/clamped. If the NOTE rendering
+  used a different window mapping than the playhead (notes misplaced relative
+  to the playhead), nothing catches it — note checks only count columns with
+  ≥3 non-bg pixels. A consistently-wrong duration in both player and viz also
+  passes. FIX: assert one known note's pixel-x against its event time
+  (__viz.spans carries {start,end,note}).
+
+C11 · LOW-MEDIUM · stress_corpus.test.mjs:3 (header) — claims "non-silent
+  output in both modes" but there is NO amplitude assertion anywhere in the
+  file (only NaN sweep at stride 97, duration bounds, event parity). An
+  all-zeros PCM with intact events passes. FIX: track max|pcm[i]| in the
+  existing sweep and assert > 0.01.
+
+C12 · LOW · e2e robustness/helpers — (a) wait_complete (190-193) and most
+  section steps are unguarded: any wait_for_function timeout aborts the whole
+  suite with a traceback — no partial report, M checks never run (B1's
+  try/except is the exception). (b) drop() (161-176) sleeps a fixed 500ms
+  (racy on slow IDB writes; wait_for_function on track count is stronger).
+  (c) reload_fresh_db (147-155) resolves deleteDatabase on onblocked and
+  proceeds — a blocked delete would surface as a confusing section-A failure,
+  not a DB error. (d) the `UP` upload dir is hardcoded in compare.js:104 with
+  no env override (SND/GOLD have one). All four are quality-of-failure nits.
+
+C13 · INFO (verified correct, evidence read line-by-line) — main.c
+  run_kdt_finite/run_ambient ARE true mirrors of fulltrack.js:
+  - 1470-frame steps (main.c:260/369 vs fulltrack.js:84); step_end math
+    identical (main.c:262/371 `(frames+1470)*768` vs fulltrack.js:121
+    Math.floor((totalFrames+1470)*768)).
+  - Tick interleaving identical: C harness_tick sets sim_time=(n+1)*58624 →
+    midi_smf_main → layer CC7 (tick≥10, mask, layer-0 never overridden) →
+    midi_vsync+SdAutoKeyOffCheck every 12th (main.c:192-212) == KdtEngine.tick
+    (engine.js:130-186) incl. the layer block position (after midi_smf_main,
+    before midi_vsync).
+  - Loop detection: all-32-tracks mf_data_loc_0 decrease at the same step
+    boundary (main.c:270-275 vs engine.js:146-155); SdSeqStop AT that boundary
+    (main.c:277 vs fulltrack.js:157-161). Ambient: per-step wrap detect with
+    prev!=0 guard (main.c:377-391) ≡ _prevAddrFill (engine.js:407-418);
+    room-stop SdVoKeyOff chain same boundary (main.c:386-390 vs
+    fulltrack.js:159 + engine.js:371-376).
+  - ambient_key_on (main.c:296-327) == AmbientEngine.keyOnAudible
+    (engine.js:329-368) line-for-line: prog<min(128,ps), tones==0 skip, tone<16,
+    vag_atr[(c*16)+tone], vag/vol≠0, note=min if min==max else center, note<0x80,
+    SdVoKeyOn voice allocation (spu_ch_tbl scan then smf_port scan — matches
+    smf_snd.c:1246-1270), SdUtKeyOnV(vc,vab,prog,tone,note,0,126,126);
+    voll=(127*127)>>7 == Sd_SeVolumeGet(127) full-volume path (sd_call.c:1175).
+  - Silence threshold |s16|>3 (main.c:215-220) ≡ float 1e-4 (fulltrack.js:47,
+    199-201); 15 silent steps / 10s cap both.
+  - Game semantics vs decomp, re-verified personally: D_800A9FDC[4] =
+    {0x1010,0x21490,0x27630,0x58F50} (sd_dat.c:8-10) → ambient slot 2 @
+    0x27630 ✓ (main.c:166, engine.js:310), BGM slot 3 @ 0x58F50 ✓;
+    g_Sd_ReverbDepths verbatim 36 values (sd_dat.c:31-38 == ambient.js:19-25,
+    flattened and compared); depth applied only for tasks 170..204
+    (sd_call.c:1309-1321); MAP302 task 182 → depth 60 ✓.
+  KNOWN BENIGN off-by-one (already A12; applies to ambient too): C counts the
+  key-off step as tail step 1 (main.c:278-283, 392-397) while the JS tail
+  phase starts counting at the NEXT step (fulltrack.js:171-177) → the C 10s
+  tail cap fires one step (1/30s) earlier. Unobservable: all current tails
+  exit via silence and the finite golden LENGTHS are exactly equal.
+  Two NOTE-only semantic nits: (1) depth predicate — main.c:354
+  `depth>0 && depth!=20` vs decomp `task∈[170,204] && depth != current` vs
+  engine.js:319 `depth!==null && depth!==20`: all agree on every real file
+  (table min 10 in-window; the 0 entry is task 205, outside); the decomp sets
+  depth BEFORE the VAB transfer, harness/JS after — no audible difference.
+  (2) JS stops ticking after stop()/keyOffAll (engine.js:193/403 gate on
+  playing) while C keeps harness_tick'ing — SdSeqStop is synchronous
+  (sound_seq_off, smf_snd.c:965-985) and midi_vsync/AutoKeyOffCheck are no-ops
+  with everything off → identical output (goldens byte-equal).
+  GAP however: the harness has NO mode for the player's capKeyOff semantics
+  (render to the maxSeconds cap, then key-off + release tail) — that player
+  feature is untested against anything (see C7).
+
+C14 · LOW · compare.js:140/145 (–extra ambient jobs) — depth 60 is HARDCODED,
+  bypassing js/core/ambient.js lookupAmbient. The golden validates the ENGINE
+  at depth 60 but NOT the filename→depth table the browser actually uses; a
+  table regression (MAP302→40, or a wrong task row) changes browser playback
+  silently while --extra stays green. (The table itself is currently verbatim-
+  correct vs sd_dat.c — verified in this audit — but unguarded.) FIX: import
+  lookupAmbient, derive the depth from the filename, assert it === 60, and add
+  a snapshot test for AMBIENT_FILES/SD_REVERB_DEPTHS.
+
+C15 · INFO · visual_audit.py:2 (header) — still self-identifies as
+  "audit_f_visual.py — round-2 … (agent F scratch script)"; it is the
+  canonical pixel suite now. Also creates a ROOT/upload-demo symlink removed
+  only on clean exit (left in the tree if the script crashes mid-run). The
+  suite audits ONLY the B2 KDT path — no ambient pixel audit (layer panel
+  hidden, ambient key-on viz), no loop-on streaming audit (the finite
+  streamed render DOES exercise the live feed — spans 792 / snapshots 2041 —
+  good; but the unbounded loop-on mode specifically is never audited).
+
+C16 · INFO (answers to the specific audit questions) —
+  - B1: measures click→(playing && pos>0.15); pos is audio-clock-derived and
+    frontier-clamped, so it DOES capture render latency + playback start
+    (measured 0.60s vs the 2.0s budget; START_LEAD 1.05s) — but not audible
+    content (see C2), and its failure branch prints a helpful diagnostic. OK
+    apart from C2.
+  - C1: verifies the POSITION NUMBER only — player.seek() sets _startPos and
+    positionSeconds follows; a wrong-chunk/wrong-offset scheduling bug (audio
+    from the wrong place) passes C1-C4. The 120ms seek debounce is absorbed
+    by the 15s wait (not racy). Labeled "on a completed render" — accurate.
+  - H2: flags + ONE frontier>pos sample ('rendering' true, '∞' collected but
+    unasserted). Does not sample frontier growth over time (a render that
+    stalls right after would pass H2/H3 and only die at H4's 180s timeout).
+  - J: player.playing + pos advance — no audio-continuity proof (an analyser
+    gap/RMS check would be needed; a mid-zoom restart could even keep pos
+    monotonic if it happened early).
+  - I3: position + golden duration only — ambient audibility unproven
+    anywhere in e2e (probe sum 3030 shows the check is feasible).
+  - A sample-shifted JS bug CANNOT pass compare (byte-identity over the whole
+    compared range diverges at the first non-silent sample) — the only hole is
+    the length (C1).
+
+RECOMMENDED NEXT ACTIONS (ordered): (1) compare.js length-equality check +
+regenerate the two loop-on goldens at 170.05/60.05 [C1]; (2) e2e audibility
+checks via analyser sum at B and I [C2]; (3) e2e pending-seek-beyond-frontier
+case (assert state.pendingSeek then the resume jump) [C3]; (4) assert G1/H4
+outcomes [C4/C5]; (5) fix the visual-audit zoom phase via __viz._window()
+introspection [C8] and delete the count_voice_cols tautology [C9]; (6) Node
+test for capKeyOff (small maxSeconds + assert a decaying non-silent tail
+after the cap) [C7/C13]; (7) stress_corpus max-amplitude assert [C11];
+(8) coverage for volume/mode-switch/rename-layers/exports [C7].

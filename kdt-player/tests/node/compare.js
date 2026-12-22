@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { HwEngine } from '../../js/core/engine.js';
 import { detectSongSet, LayerConfig } from '../../js/core/layers.js';
 import { renderFullTrack, renderAmbient } from '../../js/core/fulltrack.js';
+import { lookupAmbient } from '../../js/core/ambient.js';
 
 function readWav(path) {
   const d = readFileSync(path);
@@ -43,12 +44,14 @@ function compare(kdtPath, vabPath, goldenPath, seconds) {
   eng.play();
   const out = eng.renderSeconds(seconds);
 
-  // Golden must cover the full JS render — a zero-length or truncated golden
-  // would otherwise compare nothing and silently PASS (audit agent D finding 2).
+  // Golden must match the FULL JS render — zero-length, truncated OR LONGER
+  // goldens fail: a longer golden used to pass as a prefix compare (agent C
+  // finding C1: the loop-on goldens were 170.06/60.10 s vs the JS 170.05/60.05
+  // s renders and passed silently)
   if (golden.length === 0)
     return { ok: false, reason: 'golden is empty (0 samples)' };
-  if (golden.length < out.length)
-    return { ok: false, reason: `golden truncated (${golden.length} < ${out.length} samples)` };
+  if (golden.length !== out.length)
+    return { ok: false, reason: `length mismatch (golden ${golden.length} != js ${out.length} samples; ${(golden.length / 88200).toFixed(3)}s vs ${(out.length / 88200).toFixed(3)}s)` };
 
   const n = out.length;
   let firstDiff = -1, diffCount = 0, maxDelta = 0;
@@ -80,7 +83,7 @@ async function compareRendered(rendered, goldenPath, label) {
     out[i] = Math.round(x * 32768);
   }
   if (golden.length === 0) return { ok: false, reason: 'golden is empty', label };
-  if (golden.length < out.length) return { ok: false, reason: `golden truncated (${golden.length} < ${out.length})`, label };
+  if (golden.length !== out.length) return { ok: false, reason: `length mismatch (golden ${golden.length} != js ${out.length} samples; ${(golden.length / 88200).toFixed(3)}s vs ${(out.length / 88200).toFixed(3)}s)`, label };
   let firstDiff = -1, diffCount = 0, maxDelta = 0;
   for (let i = 0; i < out.length; i++) {
     if (out[i] !== golden[i]) {
@@ -137,12 +140,12 @@ if (process.argv[2] === '--extra') {
     },
     {
       label: 'MAP302_amb (ambient finite)',
-      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: 60, mode: 'hw', loop: false }),
+      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: (lookupAmbient('MAP302.VAB') || {}).depth ?? null, mode: 'hw', loop: false }),
       golden: `${GOLD}/MAP302_amb.wav`,
     },
     {
       label: 'MAP302_loopon (ambient stream 60.05s)',
-      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: 60, mode: 'hw', loop: true, maxSeconds: 60.05 }),
+      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: (lookupAmbient('MAP302.VAB') || {}).depth ?? null, mode: 'hw', loop: true, maxSeconds: 60.05 }),
       golden: `${GOLD}/MAP302_loopon.wav`,
     },
   ];

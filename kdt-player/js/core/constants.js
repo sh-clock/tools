@@ -64,6 +64,11 @@ export const MASTER_CLOCK = 33868800;
 
 // Game constants for BGM playback (from sd_call.c)
 export const BGM_VAB_SPU_ADDR = 0x58F50;   // D_800A9FDC[AudioType_MusicKeys]
-export const BGM_SEQ_VOL = (40 * 127) >> 7; // 39 — Sd_BgmVolumeSet(40,40) with globalVolumeBgm 127
+export const BGM_SEQ_VOL = (40 * 128) >> 7; // 40 — Sd_BgmVolumeSet(40,40) with globalVolumeBgm 128.
+// Retail-default chain (agent D, session 7): SD_Init sets the globals to
+// Q7_CLAMPED(1.0)=127, but the KCET logo — the FIRST screen, before any
+// BGM/SFX — runs Settings_RestoreDefaults → Sd_GlobalVolumeSet(Q7(1.0)=128,
+// 128, 128) (b_konami.c:150, settings_reset.c:13-31). Every note the retail
+// game ever plays uses the 128 globals: SdSeqSetVol(0, (40*128)>>7, …) = (40,40)
 export const REVERB_DEPTH_GAME = 20;        // SdUtSetReverbDepth(20,20) → vLOUT/vROUT = 20<<8
 export const MAIN_VOLUME_GAME = 127;        // SdSetMVol(127,127) → regs 0x3F80

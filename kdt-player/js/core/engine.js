@@ -268,8 +268,10 @@ export class ModernEngine extends KdtEngine {
  *  exactly like SdVoKeyOn (first keyed-off voice, else first free port), note
  *  = the tone's min when its authored range is a single note, else its center
  *  (the sample's root) — pitch/volume/reverb follow the verbatim SdUtKeyOnV
- *  chain. voll = volr = Q7_MULT(127,127) = 126: the Sd_SfxPlay full-volume
- *  path with volumeMin 0 and vol 0 (SD_Call(sfxId) → Sd_SfxPlay(task,0,0)). */
+ *  chain. voll = volr = Q7_MULT(127,128) = 127: the Sd_SfxPlay full-volume
+ *  path with volumeMin 0 and vol 0 (SD_Call(sfxId) → Sd_SfxPlay(task,0,0));
+ *  globalVolumeSe is 128 — the KCET logo's Settings_RestoreDefaults ran before
+ *  any retail SFX (agent D finding D1). */
 export class AmbientEngine {
   /** @param spuBackend SPU (hardware path) or ModernSpu (modern path) */
   constructor(spuBackend) {
@@ -329,7 +331,7 @@ export class AmbientEngine {
   keyOnAudible() {
     const libsd = this.libsd;
     const sdVh = libsd.vab_h[this._vabId].vh_addr_4;
-    const voll = (127 * 127) >> 7;   // 126: Q7_MULT(volumeSe 127, globalVolumeSe 127)
+    const voll = (127 * 128) >> 7;   // 127: Q7_MULT(volumeSe 127, globalVolumeSe 128)
     let count = 0;
     let c = 0;                       // running count of non-empty programs (SdVoKeyOn)
     for (let prog = 0; prog < 128 && prog < sdVh.vab_h.ps; prog++) {

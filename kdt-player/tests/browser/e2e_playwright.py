@@ -175,6 +175,22 @@ def main():
                 await new Promise(r => setTimeout(r, 500));
             }""", files)
 
+        def audible():
+            """Real signal flowing through the analyser (not just the clock):
+            max frequency-bin magnitude and time-domain peak."""
+            return page.evaluate("""() => {
+                const an = window.__state.player && window.__state.player.analyser;
+                if (!an) return null;
+                const f = new Uint8Array(an.frequencyBinCount);
+                an.getByteFrequencyData(f);
+                const t = new Uint8Array(an.fftSize);
+                an.getByteTimeDomainData(t);
+                let fm = 0, tm = 0;
+                for (const v of f) fm = Math.max(fm, v);
+                for (const v of t) tm = Math.max(tm, Math.abs(v - 128));
+                return { fm, tm };
+            }""")
+
         def click_row(n):
             # TRUSTED click (CDP input): unlocks the AudioContext in headless
             # Chrome; synthetic dispatchEvent clicks do not.
@@ -217,6 +233,15 @@ def main():
         except Exception:
             check(False, 'B1: seek indicator advancing within ~2 s of the play click',
                   f"playing={ev('() => window.__state.player.playing')} after {time.time()-t_click:.1f}s")
+        # poll: the analyser needs actual audio (B2's opening bars are quiet)
+        aud = None
+        for _ in range(20):
+            aud = audible()
+            if aud and aud['fm'] > 20 and aud['tm'] >= 4:
+                break
+            time.sleep(0.4)
+        check(aud and aud['fm'] > 20 and aud['tm'] >= 4,
+              'B1b: BGM is AUDIBLE (analyser signal, not just the clock)', str(aud))
         wait_complete()
         dur = ev("() => window.__state.player.duration")
         check(abs(dur - GOLDEN['B2']) < 0.5, 'B2: B2 full render == golden duration',
@@ -252,6 +277,7 @@ def main():
         check(ev("() => window.__state.player.positionSeconds") < 1.5,
               'C4: prev at pos>3 seeks back to 0',
               f"{ev('() => window.__state.player.positionSeconds.toFixed(2)')}")
+
 
         # ------------------------------------------------------------ D+E
         # rename path 1: TRUSTED dblclick on the name (works now that state
@@ -354,7 +380,11 @@ def main():
                 "() => window.__state.player.playing && !window.__state.rendering", timeout=240000)
             g = ev("() => ({name: window.__state.lib.files.get(window.__state.currentId).name,"
                    " dur: window.__state.player.duration, pos: window.__state.player.positionSeconds})")
-            check(True, 'G1: rapid next during render settles', str(g))
+            # C4: assert the settled outcome — a track IS playing, it is one of
+            # the playlist's, and its duration matches a known golden
+            durs = [GOLDEN['B2'], GOLDEN['C'], GOLDEN['T']]
+            check(g['pos'] > 0 and g['dur'] > 0 and any(abs(g['dur'] - d) < 0.5 for d in durs),
+                  'G1: rapid next during render settles on a valid playing track', str(g))
         except Exception as e:
             check(False, 'G1: rapid next during render settles', str(e)[:120])
 
@@ -373,7 +403,8 @@ def main():
                " total: document.querySelector('#timeTotal').textContent,"
                " rendering: window.__state.rendering})")
         check(h['pos'] > 1.0 and h['frontier'] > h['pos'] and h['rendering'],
-              'H2: loop ON streams — playing + render-ahead + ∞ total', str(h))
+              'H2: loop ON streams — playing + render-ahead', str(h))
+        check(h['total'] == '∞', 'H2b: loop ON shows ∞ as the total', repr(h['total']))
         pos_before = h['pos']
         page.click('#btnLoop')                 # loop OFF mid-play
         ok_kept = True
@@ -386,8 +417,9 @@ def main():
               f"pos {pos_before:.1f} -> {ev('() => window.__state.player.positionSeconds'):.1f}")
         try:
             page.wait_for_function("() => window.__state.player.complete", timeout=180000)
-            check(True, 'H4: loop OFF returns to the finite render',
-                  f"duration={ev('() => window.__state.player.duration'):.1f}s")
+            dur_h = ev("() => window.__state.player.duration")
+            check(abs(dur_h - GOLDEN['B2']) < 0.5, 'H4: loop OFF returns to the finite render',
+                  f'duration={dur_h:.1f}s (want ~{GOLDEN["B2"]:.1f}s)')
         except Exception as e:
             check(False, 'H4: loop OFF returns to the finite render', str(e)[:120])
 
@@ -451,9 +483,19 @@ def main():
               f'playing throughout={never} pos {z0:.2f} -> {z1:.2f}')
 
         # ------------------------------------------------------------ K
-        page.click('#btnPlay')                 # pause; CRUD without a live render
-        page.wait_for_function("() => !window.__state.player.playing", timeout=10000)
+        # K0: switch playlists DURING active playback — playback must stop
         n_pl = ev("() => window.__state.lib.playlists.length")
+        if not ev("() => window.__state.player.playing"):
+            page.click('#btnPlay')
+        page.wait_for_function("() => window.__state.player.playing", timeout=10000)
+        page.click('#plAdd')                   # creates + switches -> stops playback
+        time.sleep(0.5)
+        k0 = ev("() => window.__state.player.playing")
+        check(not k0, 'K0: playlist switch during playback stops playback', f'playing={k0}')
+        # remove the extra playlist to restore the K1 baseline (playback is
+        # already stopped by the switch — no pause needed)
+        page.click('#plDel')
+        time.sleep(0.5)
         page.click('#plAdd')
         time.sleep(0.5)
         pls = ev("() => window.__state.lib.playlists.map(p => p.name)")
@@ -490,6 +532,40 @@ def main():
                 " sel: document.querySelector('#plSelect').selectedOptions[0].textContent})")
         check(k2['pls'] == ['Playlist 1'] and k2['files'] == n_files - 1,
               'K4: delete playlist refcounts its file away', str(k2))
+
+        # ------------------------------------------------------------ C5
+        # pending-seek beyond the render frontier: with loop ON the gate keeps
+        # the frontier ~1.5 s ahead of the playhead, so keyboard seeks (+5 s
+        # each) quickly outrun it -> pendingSeek + 'buffering…' -> the gate
+        # races to the target and playback resumes there
+        reload_fresh_db()
+        drop(['C.KDT', 'C.VAB'])
+        page.click('#btnLoop')
+        page.evaluate("() => document.activeElement && document.activeElement.blur()")
+        click_row(1)
+        page.wait_for_function("() => window.__state.player.playing", timeout=20000)
+        page.wait_for_function("() => window.__state.player.positionSeconds > 2", timeout=15000)
+        pos0 = ev("() => window.__state.player.positionSeconds")
+        saw_pending = False
+        for _ in range(6):
+            page.keyboard.press('ArrowRight')
+            saw_pending = saw_pending or ev("() => window.__state.pendingSeek != null")
+            time.sleep(0.1)
+        try:
+            page.wait_for_function(
+                "() => window.__state.pendingSeek == null && window.__state.player.playing",
+                timeout=30000)
+            pos1 = ev("() => window.__state.player.positionSeconds")
+            # stacked rapid seeks overwrite pendingSeek (t = pos+5 at each
+            # press), so the final landing point is pos0+5..pos0+30 — require a
+            # jump well beyond the gate's 1.5 s window
+            check(saw_pending and pos1 > pos0 + 8,
+                  'C5: seek beyond frontier buffers then resumes at the target',
+                  f'sawPending={saw_pending} pos {pos0:.1f} -> {pos1:.1f}')
+        except Exception as e:
+            check(False, 'C5: seek beyond frontier buffers then resumes at the target',
+                  f'sawPending={saw_pending} err={str(e)[:80]}')
+        page.click('#btnLoop')   # loop off; let the finite render settle
 
         # ------------------------------------------------------------ L
         dom = ev("""() => {
