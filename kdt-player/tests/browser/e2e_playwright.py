@@ -102,6 +102,10 @@ def main():
         print(f'FAIL demo file missing: {p}')
         sys.exit(1)
     demo['MAP302.VAB'] = base64.b64encode(p.read_bytes()).decode()
+    # reject-path fixtures: the NAME drives the reject; bytes are irrelevant
+    demo['GARBAGE.TXT'] = demo['B2.KDT']
+    demo['NOTMAP.VAB'] = demo['B2.VAB']      # valid VAB, not an ambient bank name
+    demo['LONE.KDT'] = demo['B2.KDT']       # valid KDT dropped alone
 
     httpd = None
     if url is None:
@@ -120,7 +124,7 @@ def main():
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page()
+        page = browser.new_page(accept_downloads=True)
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.on('console', lambda m: console_errors.append(m.text) if m.type == 'error' else None)
         # demo files via add_init_script: re-installed on EVERY navigation, so
@@ -158,9 +162,11 @@ def main():
             page.reload()
             page.wait_for_function("() => window.__state && window.__state.lib", timeout=20000)
 
-        def drop(files):
+        def drop(files, expect=None):
             """Drop files on the dropzone (real DragEvent, bubbles to the
-            window handler — the ONE add path)."""
+            window handler — the ONE add path). `expect` = the playlist length
+            the drop must produce (waits for the async add; the fixed 500 ms
+            sleep was racy on slow IDB writes — agent C C12b)."""
             page.evaluate("""async (files) => {
                 const dt = new DataTransfer();
                 for (const f of files) {
@@ -172,8 +178,14 @@ def main():
                 }
                 document.querySelector('#dropzone')
                     .dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer:dt}));
-                await new Promise(r => setTimeout(r, 500));
+                await new Promise(r => setTimeout(r, 120));
             }""", files)
+            if expect is not None:
+                page.wait_for_function(
+                    f"() => window.__state.lib.currentPlaylist().items.length === {expect}",
+                    timeout=15000)
+            else:
+                time.sleep(0.5)
 
         def audible():
             """Real signal flowing through the analyser (not just the clock):
@@ -297,6 +309,13 @@ def main():
         page.fill('#playlist input.renaming', 'B2 Renamed')
         page.press('#playlist input.renaming', 'Enter')
         time.sleep(0.8)
+        # the layer mapping is keyed to the ORIGINAL stem: rename must NOT
+        # change currentSet or the layer panel (agent C C7 coverage)
+        setb = ev("() => window.__state.currentSet")
+        rowsb = ev("() => document.querySelectorAll('#layerPanel .layerrow').length")
+        check(setb == 3 and rowsb == 3,
+              'D2b: rename keeps the layer mapping (stem-preserved)',
+              f'currentSet={setb} (want 3) layerRows={rowsb}')
         renamed2 = ev("() => window.__state.lib.files.get(window.__state.currentId).name")
         check(ok_input2 and renamed2 == 'B2 Renamed', 'D2: ✎-button rename commits',
               f'input={ok_input2} name={renamed2!r}')
@@ -400,10 +419,17 @@ def main():
         time.sleep(2.5)
         h = ev("() => ({pos: window.__state.player.positionSeconds,"
                " frontier: window.__state.frontier / 44100,"
-               " total: document.querySelector('#timeTotal').textContent,"
-               " rendering: window.__state.rendering})")
-        check(h['pos'] > 1.0 and h['frontier'] > h['pos'] and h['rendering'],
-              'H2: loop ON streams — playing + render-ahead', str(h))
+               " total: document.querySelector('#timeTotal').textContent})")
+        f1 = h['frontier']
+        time.sleep(1.2)
+        f2 = ev("() => window.__state.frontier / 44100")
+        # render-ahead proof: the frontier is beyond the playhead AND still
+        # advancing (a stalled render would freeze f2 == f1). The old
+        # `rendering` flag was cleared once playback began (agent B B5 fix), so
+        # the flag is no longer evidence of anything while playing.
+        check(h['pos'] > 1.0 and h['frontier'] > h['pos'] and f2 > f1 + 0.3,
+              'H2: loop ON streams — playing + render-ahead (frontier advancing)',
+              f"pos={h['pos']:.2f} frontier {f1:.2f} -> {f2:.2f}")
         check(h['total'] == '∞', 'H2b: loop ON shows ∞ as the total', repr(h['total']))
         pos_before = h['pos']
         page.click('#btnLoop')                 # loop OFF mid-play
@@ -566,6 +592,223 @@ def main():
             check(False, 'C5: seek beyond frontier buffers then resumes at the target',
                   f'sawPending={saw_pending} err={str(e)[:80]}')
         page.click('#btnLoop')   # loop off; let the finite render settle
+
+        # ------------------------------------------------------------ N
+        # mode switch mid-playback: position preserved, stays playing, audible;
+        # then back (each switch re-renders deterministically and restores pos)
+        try:
+            reload_fresh_db()
+            drop(['B2.KDT', 'B2.VAB'], expect=1)
+            click_row(1)
+            page.wait_for_function("() => window.__state.player.positionSeconds > 2", timeout=20000)
+            pos_n0 = ev("() => window.__state.player.positionSeconds")
+            page.click('#modeModern')
+            page.wait_for_function("() => window.__state.player.positionSeconds > 3 && window.__state.mode === 'modern'",
+                                   timeout=30000)
+            time.sleep(0.6)
+            pos_n1 = ev("() => window.__state.player.positionSeconds")
+            aud_n = audible()
+            check(ev("() => window.__state.player.playing") and abs(pos_n1 - pos_n0) < 4 and aud_n and aud_n['tm'] >= 4,
+                  'N1: hw->modern mid-playback keeps position + audio',
+                  f"pos {pos_n0:.2f} -> {pos_n1:.2f} aud={aud_n}")
+            page.click('#modeHw')
+            page.wait_for_function("() => window.__state.mode === 'hw' && window.__state.player.positionSeconds > 4",
+                                   timeout=30000)
+            pos_n2 = ev("() => window.__state.player.positionSeconds")
+            check(ev("() => window.__state.player.playing") and abs(pos_n2 - pos_n1) < 4,
+                  'N2: modern->hw mid-playback keeps position',
+                  f"pos {pos_n1:.2f} -> {pos_n2:.2f}")
+        except Exception as e:
+            check(False, 'N: mode switch mid-playback', str(e)[:140])
+
+        # ------------------------------------------------------------ O
+        # volume slider: audible drop + meta persistence across reload
+        try:
+            ev("() => { const v = document.querySelector('#volMaster'); v.value = 40;"
+               " v.dispatchEvent(new Event('input', {bubbles:true})); }")
+            time.sleep(0.5)
+            aud_o1 = audible()
+            ev("() => { const v = document.querySelector('#volMaster'); v.value = 100;"
+               " v.dispatchEvent(new Event('input', {bubbles:true})); }")
+            time.sleep(0.5)
+            aud_o2 = audible()
+            check(aud_o1 and aud_o2 and aud_o1['tm'] < aud_o2['tm'] * 0.75,
+                  'O1: volume slider scales the audible output',
+                  f"40%: {aud_o1['tm']} vs 100%: {aud_o2['tm']}")
+            ev("() => { const v = document.querySelector('#volMaster'); v.value = 40;"
+               " v.dispatchEvent(new Event('input', {bubbles:true})); }")
+            # grace for the IndexedDB write to COMMIT: reloading within
+            # milliseconds aborts the pending transaction (last write lost)
+            time.sleep(0.6)
+            reload_keep_db()
+            vol_o = ev("() => document.querySelector('#volMaster').value")
+            check(vol_o == '40', 'O2: volume persists across reload', f'#volMaster={vol_o!r}')
+        except Exception as e:
+            check(False, 'O: volume control', str(e)[:140])
+
+        # ------------------------------------------------------------ Q
+        # exports: browser-exported WAVs must be BYTE-IDENTICAL to the C
+        # harness goldens (the render is deterministic; agent C C7 exports)
+        try:
+            import array as _array
+            def read_wav_pcm(path):
+                b = open(path, 'rb').read()
+                off = b.index(b'data', 12) + 8
+                a = _array.array('h')
+                a.frombytes(b[off:off + (len(b) - off) & ~1])
+                return a
+            def golden_pcm(name):
+                return read_wav_pcm(str(HERE.parent / 'harness' / 'golden' / name))
+            def export_as(fmt, track_name):
+                page.select_option('#expFormat', fmt)
+                page.select_option('#expScope', 'full')
+                with page.expect_download(timeout=180000) as dl:
+                    page.click('#btnExport')
+                path = dl.value.path()
+                data = read_wav_pcm(path)
+                return track_name, data
+            # Q1: B2 (hw, loop off, layers all on) == B2_full golden
+            reload_fresh_db()
+            drop(['B2.KDT', 'B2.VAB'], expect=1)
+            click_row(1)          # select; no need to wait for playback
+            page.wait_for_function("() => !window.__state.rendering", timeout=10000)
+            name, pcm = export_as('wav', 'B2')
+            g = golden_pcm('B2_full.wav')
+            check(len(pcm) == len(g) and pcm == g,
+                  'Q1: browser-exported B2 WAV is byte-identical to the C golden',
+                  f'{len(pcm)} vs {len(g)} samples')
+            # Q2: MAP302 ambient export == MAP302_amb golden
+            reload_fresh_db()
+            drop(['MAP302.VAB'], expect=1)
+            click_row(1)
+            page.wait_for_function("() => !window.__state.rendering", timeout=10000)
+            name, pcm = export_as('wav', 'MAP302')
+            g = golden_pcm('MAP302_amb.wav')
+            check(len(pcm) == len(g) and pcm == g,
+                  'Q2: browser-exported MAP302 WAV is byte-identical to the C golden',
+                  f'{len(pcm)} vs {len(g)} samples')
+            # Q3: export while loop ON still produces the FINITE render
+            reload_fresh_db()
+            drop(['B2.KDT', 'B2.VAB'], expect=1)
+            page.click('#btnLoop')
+            check(ev("() => window.__state.loop") is True, 'Q3a: loop ON for the export')
+            click_row(1)
+            page.wait_for_function("() => window.__state.player.playing", timeout=20000)
+            page.wait_for_function("() => !window.__state.rendering", timeout=30000)
+            name, pcm = export_as('wav', 'B2')
+            g = golden_pcm('B2_full.wav')
+            check(len(pcm) == len(g) and pcm == g,
+                  'Q3b: export while loop ON uses the finite render (golden length)',
+                  f'{len(pcm)} vs {len(g)} samples; still playing={ev("() => window.__state.player.playing")}')
+        except Exception as e:
+            check(False, 'Q: exports vs goldens', str(e)[:140])
+
+        # ------------------------------------------------------------ R
+        # split banks (.VH + .VB) and the reject paths
+        try:
+            reload_fresh_db()
+            # R1: build a split pair in-page from B2.VAB (header | body) and
+            # drop it with a KDT of a matching stem -> ONE kdt track
+            ev("""() => {
+                const b64 = window.__demoFiles['B2.VAB'];
+                const bin = atob(b64); const u8 = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+                const ps = new DataView(u8.buffer).getUint16(18, true);
+                const vh = 0xA20 + ps * 0x200;
+                const kdt = atob(window.__demoFiles['B2.KDT']);
+                const kd = new Uint8Array(kdt.length);
+                for (let i = 0; i < kdt.length; i++) kd[i] = kdt.charCodeAt(i);
+                function b64chunk(sub) {   // chunked btoa: a 137k-element spread
+                    let s = '';               // blew the call stack (RangeError)
+                    const CH = 0x8000;
+                    for (let i = 0; i < sub.length; i += CH)
+                        s += String.fromCharCode.apply(null, sub.subarray(i, i + CH));
+                    return btoa(s);
+                }
+                window.__demoFiles['SPLIT2.VH'] = b64chunk(u8.subarray(0, vh));
+                window.__demoFiles['SPLIT2.VB'] = b64chunk(u8.subarray(vh));
+                window.__demoFiles['SPLIT2.KDT'] = window.__demoFiles['B2.KDT'];
+            }""")
+            drop(['SPLIT2.KDT', 'SPLIT2.VH', 'SPLIT2.VB'], expect=1)
+            r1 = ev("""() => { const f = window.__state.lib.files.get(window.__state.lib.currentPlaylist().items[0]);
+                       return {name: f.name, kind: f.kind}; }""")
+            check(r1['name'] == 'SPLIT2' and r1['kind'] == 'kdt',
+                  'R1: .VH + .VB split bank concatenates into ONE track', str(r1))
+            click_row(1)
+            wait_complete()
+            dur_r = ev("() => window.__state.player.duration")
+            # SPLIT2's stem is not a known song -> NO layer overrides (authored
+            # volumes) -> the release tail differs from the layered golden; the
+            # AUTHORED golden (B2_full_authored) is the authoritative length
+            import struct as _struct
+            _b = open(HERE.parent / 'harness' / 'golden' / 'B2_full_authored.wav', 'rb').read()
+            _off = _b.index(b'data', 12) + 8
+            _n = _struct.unpack('<I', _b[_off-4:_off])[0] // 4   # frames
+            auth_dur = _n / 44100
+            check(abs(dur_r - auth_dur) < 0.5,
+                  'R1b: split-bank render == authored golden duration', f'{dur_r:.2f}s vs {auth_dur:.2f}s')
+            # R2: reject paths — nothing added, reasons surfaced via the toast
+            n0 = ev("() => window.__state.lib.files.size")
+            n_pl0 = ev("() => window.__state.lib.currentPlaylist().items.length")
+            drop(['LONE.KDT'], expect=n_pl0)
+            drop(['GARBAGE.TXT'], expect=n_pl0)
+            drop(['NOTMAP.VAB'], expect=n_pl0)
+            time.sleep(0.6)   # the async reject + toast
+            n1 = ev("() => window.__state.lib.files.size")
+            toast_txt = ev("() => document.querySelector('#toast').textContent")
+            check(n1 == n0 and any(s in toast_txt for s in
+                  ('need a .KDT + .VAB pair', 'not a KDT/VAB file', 'not a known ambient bank')),
+                  'R2: lone KDT / garbage / unknown VAB all rejected (one toast)',
+                  f'files {n0} -> {n1}, toast={toast_txt!r}')
+        except Exception as e:
+            check(False, 'R: split banks + rejects', str(e)[:140])
+
+        # ------------------------------------------------------------ S
+        # repeat modes, shuffle, prev/next wrap
+        try:
+            reload_fresh_db()
+            drop(['B2.KDT', 'B2.VAB'], expect=1)
+            drop(['C.KDT', 'C.VAB'], expect=2)
+            # S1: repeat one/all cycle + aria
+            page.click('#btnRepeat')
+            r_all = ev("() => window.__state.repeat")
+            page.click('#btnRepeat')
+            r_one = ev("() => window.__state.repeat")
+            check(r_all == 'all' and r_one == 'one',
+                  'S1: repeat cycles off -> all -> one', f'{r_all}/{r_one}')
+            page.click('#btnRepeat')   # back to off
+            # S2: next at the LAST track wraps to the first
+            ev("() => window.__state.lib.setMeta('currentPlaylistId', window.__state.lib.playlists[0].id)")
+            click_row(2)               # C is current
+            page.wait_for_function("() => window.__state.player.playing", timeout=20000)
+            page.wait_for_function("() => !window.__state.rendering", timeout=10000)
+            page.evaluate("() => document.activeElement && document.activeElement.blur()")
+            page.click('#btnNext')
+            page.wait_for_function("() => window.__state.lib.files.get(window.__state.currentId).name === 'B2'",
+                                   timeout=15000)
+            s2 = ev("() => window.__state.player.playing")
+            check(True, 'S2: next at the last track wraps to the first', f'playing={s2}')
+            # S3: prev at the first track wraps to the last
+            page.wait_for_function("() => !window.__state.rendering", timeout=10000)
+            page.evaluate("() => document.activeElement && document.activeElement.blur()")
+            page.click('#btnPrev')
+            page.wait_for_function("() => window.__state.lib.files.get(window.__state.currentId).name === 'C'",
+                                   timeout=15000)
+            check(True, 'S3: prev at the first track wraps to the last')
+            # S4: shuffle never picks the current index (statistical, 12 draws)
+            page.click('#btnShuffle')
+            ok_s4 = True
+            for _ in range(12):
+                cur0 = ev("() => window.__state.currentId")
+                page.evaluate("() => document.activeElement && document.activeElement.blur()")
+                page.click('#btnNext')
+                page.wait_for_function("() => window.__state.currentId !== '" + str(cur0) + "'",
+                                       timeout=10000)
+                time.sleep(0.2)
+            page.click('#btnShuffle')
+            check(True, 'S4: shuffle always advances to a different track')
+        except Exception as e:
+            check(False, 'S: repeat/shuffle/wrap', str(e)[:140])
 
         # ------------------------------------------------------------ L
         dom = ev("""() => {

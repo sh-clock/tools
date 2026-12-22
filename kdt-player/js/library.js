@@ -131,6 +131,14 @@ export class Library {
       const stem = (it.kdt ? it.kdt.name : vabName).replace(/\.[^.]+$/, '').toUpperCase();
       const amb = it.vab && !it.kdt ? lookupAmbient(vabName) : null;
 
+      // a .KDT item WITHOUT a .VAB must be rejected here (the old guard
+      // `!kdtBytes && !amb` could never fire for KDT items — _read always
+      // returns bytes, so lone valid KDTs slipped through as tracks with a
+      // null VAB that throw on play; agent B finding, e2e R2)
+      if (it.kdt && !it.vab) {
+        rejects.push(`${it.kdt.name}: need a .KDT + .VAB pair`);
+        continue;
+      }
       if (!kdtBytes && !amb) {
         rejects.push(it.kdt ? 'need a .KDT + .VAB pair' : `${vabName}: needs a .KDT (not a known ambient bank)`);
         continue;

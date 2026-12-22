@@ -273,15 +273,31 @@ static int run_kdt_finite(int argc, char **argv)
             }
         }
         for (int i = 0; i < 32; i++) prev_loc[i] = smf_song[0].tracks_0[i].mf_data_loc_0;
-        /* key-off at the step boundary where looped became true */
-        if (looped && !stopped) { SdSeqStop(0); stopped = 1; }
-        if (stopped) {
+        /* key-off at the step boundary where looped became true — then BREAK
+         * the render loop (the JS runRender does exactly this: engine.stop()
+         * at the end-check, then a separate tail phase). The old inline
+         * stopped-block counted the key-off step as tail step 1; when that
+         * step was itself silent the 15-silence break fired one step early
+         * (A12 — exposed by the authored golden B2_full_authored). */
+        if (looped && !stopped) { SdSeqStop(0); stopped = 1; break; }
+        taken = g_spu.out_len;
+    }
+    /* ---- release tail (separate loop: counts from the step AFTER the
+     *      key-off step, exactly like fulltrack.js's tail phase) ---- */
+    if (stopped) {
+        for (;;) {
+            s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
+            if (step_end > cap) break;
+            while ((s64)((tick_n + 1) * SYSCLK_PER_SEQ_TICK) <= step_end)
+                harness_tick(&tick_n, &timer_sync, layer_row, layer_mask, authored_mode);
+            g_spu.sim_time = step_end;
+            sh_spu_advance_to(&g_spu, step_end);
             tail_steps++;
             if (step_is_silent(&g_spu, taken)) silent_steps++; else silent_steps = 0;
             if (silent_steps >= 15) break;
             if (tail_steps * STEP_FRAMES >= 44100 * 10) break;
+            taken = g_spu.out_len;
         }
-        taken = g_spu.out_len;
     }
     s16 *pcm; size_t pcm_len;
     if (g_spu.out) { pcm = g_spu.out; pcm_len = g_spu.out_len; g_spu.out = NULL; g_spu.out_len = 0; }
@@ -467,13 +483,27 @@ static int run_ambient(int argc, char **argv)
                 keyed_off = 1;
             }
         }
-        if (keyed_off) {
+        /* room-stop at the wrap boundary — then BREAK; the tail is a separate
+         * loop counting from the NEXT step (JS fulltrack.js parity; the old
+         * inline block counted the key-off step as tail step 1) */
+        if (keyed_off) break;
+        taken = g_spu.out_len;
+    }
+    if (keyed_off) {
+        for (;;) {
+            s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
+            if (step_end > cap && !loopon) break;
+            if (step_end > cap + (s64)STEP_FRAMES * 768 * 2) break;
+            while ((s64)((tick_n + 1) * SYSCLK_PER_SEQ_TICK) <= step_end)
+                harness_tick(&tick_n, &timer_sync, NULL, 0x7F, 0);
+            g_spu.sim_time = step_end;
+            sh_spu_advance_to(&g_spu, step_end);
             tail_steps++;
             if (step_is_silent(&g_spu, taken)) silent_steps++; else silent_steps = 0;
             if (silent_steps >= 15) break;
             if (tail_steps * STEP_FRAMES >= 44100 * 10) break;
+            taken = g_spu.out_len;
         }
-        taken = g_spu.out_len;
     }
     if (capoff && loopon) {
         /* mirror the JS capKeyOff: the loop above broke at the cap step

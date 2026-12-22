@@ -19,6 +19,7 @@ echo "40 regression goldens done"
 "$H" --finite "$SND/B2.KDT" "$SND/B2.VAB" 200 "$G/B2_full.wav" --set 3 > /dev/null
 "$H" --finite "$SND/C.KDT"  "$SND/C.VAB"  200 "$G/C_full.wav"  --set 4 > /dev/null
 "$H" --finite "$SND/T.KDT"  "$SND/T.VAB"  200 "$G/T_full.wav"  --set 29 > /dev/null
+"$H" --finite "$SND/B2.KDT" "$SND/B2.VAB" 200 "$G/B2_full_authored.wav" --set 3 --authored > /dev/null
 # loop-on streams: plain mode (the driver loops like the game; fixed seconds)
 "$H" "$SND/B2.KDT" "$SND/B2.VAB" 170.05 "$G/B2_loopon.wav" --set 3 > /dev/null
 # ambient bank (depth from the game table via --depth; 60 = MAP302 task 182)

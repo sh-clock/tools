@@ -512,6 +512,10 @@ async function playFrom(sec) {
       if (state.gen !== gen) return rendered;
       state.player.setComplete();
       if (!wantLoop) {
+        // B20 fix: pin the now-current render BEFORE cachePut — otherwise the
+        // LRU can evict the just-cached entry (it was not pinned), forcing a
+        // full re-render on the next replay of this track.
+        state.pinnedRendered = rendered;
         cachePut(key, rendered);
         t.duration = rendered.duration;
         setRowStatus(trackId, fmtTime(rendered.duration));
@@ -546,6 +550,14 @@ async function playFrom(sec) {
     state.pendingRestore = null;
     applyAfterPlay(null, sec);
     startRaf();
+    // B5 fix: playback has begun — the UI must not keep showing '…'/'rendering'
+    // while the (possibly unbounded) stream render continues in the background;
+    // loop-on streams stay in `rendering` for up to the 480 s cap otherwise.
+    if (state.renderingGen === gen && state.player.playing) {
+      state.rendering = false;
+      setStatus('ready');
+      updateTransport();
+    }
     done.catch(e => {
       if (e && e.message === 'render cancelled') return;
       console.error(e);
@@ -770,9 +782,14 @@ function rerenderIfLoaded() {
   const t = currentTrack();
   if (!t) return;
   const prior = state.pendingRestore;
-  const pos = prior ? prior.pos : state.player.positionSeconds;
-  const wasPlaying = prior ? prior.playing : state.player.playing;
+  // B4 fix: an active pendingSeek (a seek still waiting for the frontier) is
+  // the user's LATEST position intent — it must survive the re-render, not be
+  // replaced by the stale pre-seek position.
+  const pos = prior ? prior.pos
+    : (state.pendingSeek != null ? state.pendingSeek / SAMPLE_RATE : state.player.positionSeconds);
+  const wasPlaying = prior ? prior.playing : (state.pendingSeek != null ? state.pendingSeekPlaying : state.player.playing);
   state.pendingRestore = { pos, playing: wasPlaying };
+  state.pendingSeek = null;
   if (wasPlaying) {
     playFrom(pos);
   } else {

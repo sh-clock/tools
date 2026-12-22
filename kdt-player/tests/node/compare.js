@@ -136,6 +136,14 @@ if (process.argv[2] === '--extra') {
       golden: `${GOLD}/T_full.wav`,
     },
     {
+      label: 'B2_full_authored (finite, raw authored volumes)',
+      run: () => renderFullTrack({
+        kdt: new Uint8Array(readFileSync(`${SND}/B2.KDT`)), vab: new Uint8Array(readFileSync(`${SND}/B2.VAB`)),
+        layerConfig: new LayerConfig(3, 0x7F, true), mode: 'hw', loop: false,
+      }),
+      golden: `${GOLD}/B2_full_authored.wav`,
+    },
+    {
       label: 'B2_loopon (stream 170.05s)',
       run: () => renderFullTrack({
         kdt: new Uint8Array(readFileSync(`${SND}/B2.KDT`)), vab: new Uint8Array(readFileSync(`${SND}/B2.VAB`)),
