@@ -326,6 +326,74 @@ static int ambient_key_on(s32 vab_id, KeyedTone *keyed, int max_keyed)
     return n;
 }
 
+
+/* ---- KDT cap-off mode: loop-on stream, cut at `seconds` with a KEY-OFF at
+ *      the first step boundary at/after the cap, then the release tail.
+ *      Mirrors renderFullTrack(loop:true, capKeyOff:true, streaming:false):
+ *      1470-frame steps; the break is AFTER the crossing step (JS checks
+ *      totalFrames >= maxFrames after the step); NO final trim (the tail is
+ *      part of the render — the JS caller-side trim skips capKeyOff). */
+static int run_kdt_capoff(int argc, char **argv)
+{
+    const char *kdt_path = argv[1], *vab_path = argv[2];
+    double seconds = atof(argv[3]);
+    const char *wav_path = argc > 4 && argv[4][0] != '-' ? argv[4] : "ref_out.wav";
+    int layer_set = -1; u32 layer_mask = 0x7F; int authored_mode = 0;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--set") == 0 && i + 1 < argc) layer_set = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) layer_mask = (u32)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--authored") == 0) authored_mode = 1;
+    }
+    if (layer_set < 0) layer_set = detect_song_set(kdt_path);
+    if (layer_set > 40) layer_set = 0;
+    const u8 *layer_row = layer_set ? g_layer_rows[layer_set] : NULL;
+
+    size_t kdt_size, vab_size;
+    u8 *kdt = read_file(kdt_path, &kdt_size);
+    u8 *vab = read_file(vab_path, &vab_size);
+
+    harness_boot();
+    VabHdr *vh = (VabHdr *)vab;
+    s32 vab_id = SdVabOpenHeadSticky(vab, 3, BGM_VAB_SPU_ADDR);
+    if (vab_id < 0) { fprintf(stderr, "SdVabOpenHeadSticky failed\n"); return 1; }
+    u32 vh_size = 0xA20 + (u32)vh->ps * 0x200;
+    if (SdVabTransBody(vab + vh_size, vab_id) < 0) { fprintf(stderr, "SdVabTransBody failed\n"); return 1; }
+    if (SdSeqOpen((s32 *)kdt, 3) < 0) { fprintf(stderr, "SdSeqOpen failed\n"); return 1; }
+    SdSeqPlay(0, 1, 0);
+    SdSeqSetVol(0, (40 * 128) >> 7, (40 * 128) >> 7);
+
+    u32 tick_n = 0; s32 timer_sync = 0;
+    const size_t STEP_FRAMES = 1470;
+    const size_t target_frames = (size_t)(seconds * 44100.0);
+    for (;;) {
+        s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
+        while ((s64)((tick_n + 1) * SYSCLK_PER_SEQ_TICK) <= step_end)
+            harness_tick(&tick_n, &timer_sync, layer_row, layer_mask, authored_mode);
+        g_spu.sim_time = step_end;
+        sh_spu_advance_to(&g_spu, step_end);
+        if (g_spu.out_len / 2 >= target_frames) break;   /* AFTER the step (JS order) */
+    }
+    SdSeqStop(0);                                        /* engine.stop() at the boundary */
+    size_t taken = g_spu.out_len;
+    size_t silent_steps = 0, tail_steps = 0;
+    for (;;) {                                           /* release tail: no ticks (playing=false) */
+        s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
+        g_spu.sim_time = step_end;
+        sh_spu_advance_to(&g_spu, step_end);
+        tail_steps++;
+        if (step_is_silent(&g_spu, taken)) silent_steps++; else silent_steps = 0;
+        if (silent_steps >= 15) break;
+        if (tail_steps * STEP_FRAMES >= 44100 * 10) break;
+        taken = g_spu.out_len;
+    }
+    s16 *pcm; size_t pcm_len;
+    if (g_spu.out) { pcm = g_spu.out; pcm_len = g_spu.out_len; g_spu.out = NULL; g_spu.out_len = 0; }
+    else { pcm = sh_spu_release_output(&g_spu, &pcm_len); }
+    write_wav(wav_path, pcm, pcm_len / 2);                /* NO trim: the tail is kept */
+    printf("wrote %s: %zu frames (%.3f s) capoff\n", wav_path, pcm_len / 2, (double)(pcm_len / 2) / 44100.0);
+    return 0;
+}
+
 /* ---- ambient mode: standalone VAB, no KDT (finite room-stop or plain seconds) */
 static int run_ambient(int argc, char **argv)
 {
@@ -333,13 +401,14 @@ static int run_ambient(int argc, char **argv)
     /* ambient invocation: kdt_ref --ambient <file.VAB> <seconds> [out.wav] [--depth N] [--loopon] */
     const char *wav_path = "ref_out.wav";
     double seconds = 30;
-    int depth = -1, loopon = 0;
+    int depth = -1, loopon = 0, capoff = 0;
     /* positional: [1]=VAB [2]=seconds [3]=out.wav, then flags */
     if (argc > 2 && argv[2][0] != '-') seconds = atof(argv[2]);
     if (argc > 3 && argv[3][0] != '-') wav_path = argv[3];
     for (int i = 2; i < argc; i++) {
         if (argv[i][0] == '-' && strcmp(argv[i], "--depth") == 0 && i + 1 < argc) depth = atoi(argv[++i]);
         else if (argv[i][0] == '-' && strcmp(argv[i], "--loopon") == 0) loopon = 1;
+        else if (argv[i][0] == '-' && strcmp(argv[i], "--capoff") == 0) capoff = 1;
     }
     size_t vab_size;
     u8 *vab = read_file(vab_path, &vab_size);
@@ -372,7 +441,8 @@ static int run_ambient(int argc, char **argv)
      * step_end>cap break quantized the golden one step short) */
     const size_t target_frames = (size_t)(seconds * 44100.0);
     for (;;) {
-        if (loopon && g_spu.out_len / 2 >= target_frames) break;
+        if (loopon && !capoff && g_spu.out_len / 2 >= target_frames) break;
+        if (loopon && capoff && g_spu.out_len / 2 >= target_frames) break; /* capoff breaks AFTER the step (same value at break; the key-off below is the difference) */
         s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
         /* loop-on: the frame-exact check above owns termination (the sysclk
          * cap would break one step early); cap stays as a safety bound */
@@ -405,6 +475,34 @@ static int run_ambient(int argc, char **argv)
         }
         taken = g_spu.out_len;
     }
+    if (capoff && loopon) {
+        /* mirror the JS capKeyOff: the loop above broke at the cap step
+         * boundary with everything still keyed; key-off here (the game's
+         * room-stop chain), then the release tail on the SAME live output
+         * buffer — this block runs BEFORE the release epilogue (advancing
+         * after the direct release would hit a stale _out_cap / NULL out). */
+        size_t silent2 = 0, tail2 = 0;
+        size_t taken2 = g_spu.out_len;
+        const size_t STEP2 = 1470;
+        for (int k = 0; k < nkeyed; k++)
+            SdVoKeyOff((vab_id << 8) | keyed[k].prog, keyed[k].note << 8);
+        for (;;) {
+            s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP2)) * 768.0);
+            g_spu.sim_time = step_end;
+            sh_spu_advance_to(&g_spu, step_end);
+            tail2++;
+            if (step_is_silent(&g_spu, taken2)) silent2++; else silent2 = 0;
+            if (silent2 >= 15) break;
+            if (tail2 * STEP2 >= 44100 * 10) break;
+            taken2 = g_spu.out_len;
+        }
+        s16 *pcmc; size_t pcmc_len;
+        if (g_spu.out) { pcmc = g_spu.out; pcmc_len = g_spu.out_len; g_spu.out = NULL; g_spu.out_len = 0; }
+        else { pcmc = sh_spu_release_output(&g_spu, &pcmc_len); }
+        write_wav(wav_path, pcmc, pcmc_len / 2);
+        printf("wrote %s: %zu frames (%.3f s) ambient capoff\n", wav_path, pcmc_len / 2, (double)(pcmc_len / 2) / 44100.0);
+        return 0;
+    }
     s16 *pcm; size_t pcm_len;
     if (g_spu.out) { pcm = g_spu.out; pcm_len = g_spu.out_len; g_spu.out = NULL; g_spu.out_len = 0; }
     else { pcm = sh_spu_release_output(&g_spu, &pcm_len); }
@@ -428,12 +526,19 @@ int main(int argc, char **argv)
             argc--;
             return run_kdt_finite(argc, argv);
         }
+        if (strcmp(argv[i], "--capoff") == 0) {
+            for (int j = i; j + 1 < argc; j++) argv[j] = argv[j + 1];
+            argc--;
+            return run_kdt_capoff(argc, argv);
+        }
     }
     if (argc < 4) {
         fprintf(stderr, "usage: %s <file.KDT> <file.VAB> <seconds> [out.wav] [out.log] [--set N] [--layers M] [--authored]\n"
                         "  --set N     channel-set row 0..40 (default: auto from KDT filename; 0 = none)\n"
                         "  --layers M  layer enable mask, bit0..6 = layers 1..7 (default 0x7F = all on)\n"
-                        "  --authored  raw authored playback (no layer volume overrides)\n", argv[0]);
+                        "  --authored  raw authored playback (no layer volume overrides)\n"
+                        "  --capoff    loop-on stream cut at <seconds> with a key-off + release tail\n"
+                        "  --ambient ... [--loopon] [--capoff N] standalone-VAB variants\n", argv[0]);
         return 1;
     }
     const char *kdt_path = argv[1], *vab_path = argv[2];

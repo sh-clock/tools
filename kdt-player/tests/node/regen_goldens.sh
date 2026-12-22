@@ -24,5 +24,9 @@ echo "40 regression goldens done"
 # ambient bank (depth from the game table via --depth; 60 = MAP302 task 182)
 "$H" --ambient "$UP/MAP302.VAB" 60 "$G/MAP302_amb.wav" --depth 60 > /dev/null
 "$H" --ambient "$UP/MAP302.VAB" 60.05 "$G/MAP302_loopon.wav" --depth 60 --loopon > /dev/null
+# capoff: loop-on streams cut at the cap with a key-off + release tail
+# (mirrors renderFullTrack/renderAmbient capKeyOff — fulltrack.js)
+"$H" --capoff "$SND/B2.KDT" "$SND/B2.VAB" 20 "$G/B2_capoff.wav" --set 3 > /dev/null
+"$H" --ambient "$UP/MAP302.VAB" 15 "$G/MAP302_capoff.wav" --depth 60 --loopon --capoff > /dev/null
 echo "extra goldens done"
 ls -la "$G" | tail -8

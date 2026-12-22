@@ -150,7 +150,12 @@ async function runRender({
     else { reportedLen = pcmLen; }
 
     if (totalFrames >= maxFrames) {
-      if (capKeyOff && keyOffAtEnd) { engine.stop(); phase = 'tail'; }
+      // capKeyOff alone decides (A5): key off at this step boundary + release
+      // tail. The shipped form `capKeyOff && keyOffAtEnd` was unsatisfiable —
+      // callers pass keyOffAtEnd=!loop while capKeyOff requires loop — so the
+      // "graceful tailed finish at the cap" never fired (hard cut instead).
+      // keyOffAtEnd still governs only the endCheck path above.
+      if (capKeyOff) { engine.stop(); phase = 'tail'; }
       break;
     }
 
@@ -255,7 +260,10 @@ export async function renderFullTrack({
     streaming: loop && streaming, maxFrames, capKeyOff: capKeyOff && loop,
   });
   let outPcm = rendered.pcm;
-  if (loop && (outPcm.length >> 1) > maxFrames) outPcm = outPcm.subarray(0, maxFrames * 2);
+  // live-cut loop-on renders are trimmed to the exact cap; capKeyOff renders
+  // KEEP their release tail — trimming would cut the tailed ending off
+  // (the C harness --capoff mode mirrors this: no final trim)
+  if (loop && !capKeyOff && (outPcm.length >> 1) > maxFrames) outPcm = outPcm.subarray(0, maxFrames * 2);
   return {
     pcm: outPcm,
     sampleRate: SAMPLE_RATE,
@@ -316,7 +324,8 @@ export async function renderAmbient({
     streaming: loop && streaming, maxFrames, capKeyOff: capKeyOff && loop,
   });
   let outPcm = rendered.pcm;
-  if (loop && (outPcm.length >> 1) > maxFrames) outPcm = outPcm.subarray(0, maxFrames * 2);
+  // same rule as renderFullTrack: a capKeyOff render keeps its release tail
+  if (loop && !capKeyOff && (outPcm.length >> 1) > maxFrames) outPcm = outPcm.subarray(0, maxFrames * 2);
   return {
     pcm: outPcm,
     sampleRate: SAMPLE_RATE,

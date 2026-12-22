@@ -104,7 +104,12 @@ if (process.argv[2] === '--extra') {
   // session-7 goldens: full finite renders, loop-on streams, ambient bank
   const SND = process.env.KDT_SND_DIR || resolve(dirname(fileURLToPath(import.meta.url)), '../../../../PoC/input/SND');
   const GOLD = process.env.KDT_GOLD_DIR || resolve(dirname(fileURLToPath(import.meta.url)), '../harness/golden');
-  const UP = '/home/z/my-project/upload';
+  const UP = process.env.KDT_UPLOAD_DIR || '/home/z/my-project/upload';
+  // C14 guard: the ambient jobs must derive the reverb depth from the REAL
+  // table the browser uses — a table regression (wrong task row / depth) must
+  // fail HERE, loudly, not silently render at the right depth by coincidence.
+  const mapDepth = (lookupAmbient('MAP302.VAB') || {}).depth;
+  if (mapDepth !== 60) throw new Error(`lookupAmbient('MAP302.VAB').depth must be 60 (got ${mapDepth}) — AMBIENT_FILES table regression vs sd_dat.c g_Sd_ReverbDepths`);
   const jobs = [
     {
       label: 'B2_full (finite loop-off)',
@@ -145,8 +150,23 @@ if (process.argv[2] === '--extra') {
     },
     {
       label: 'MAP302_loopon (ambient stream 60.05s)',
-      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: (lookupAmbient('MAP302.VAB') || {}).depth ?? null, mode: 'hw', loop: true, maxSeconds: 60.05 }),
+      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: mapDepth, mode: 'hw', loop: true, maxSeconds: 60.05 }),
       golden: `${GOLD}/MAP302_loopon.wav`,
+    },
+    {
+      label: 'B2_capoff (loop-on cap 20s + key-off tail)',
+      run: () => renderFullTrack({
+        kdt: new Uint8Array(readFileSync(`${SND}/B2.KDT`)), vab: new Uint8Array(readFileSync(`${SND}/B2.VAB`)),
+        layerConfig: new LayerConfig(3, 0x7F, false), mode: 'hw', loop: true, maxSeconds: 20, capKeyOff: true,
+      }),
+      golden: `${GOLD}/B2_capoff.wav`,
+      expect: { beyondCapNonSilent: 20 },
+    },
+    {
+      label: 'MAP302_capoff (ambient cap 15s + key-off tail)',
+      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: mapDepth, mode: 'hw', loop: true, maxSeconds: 15, capKeyOff: true }),
+      golden: `${GOLD}/MAP302_capoff.wav`,
+      expect: { beyondCapNonSilent: 15 },
     },
   ];
   let pass = 0;
@@ -154,6 +174,21 @@ if (process.argv[2] === '--extra') {
     try {
       const rendered = await job.run();
       const r = await compareRendered(rendered, job.golden, job.label);
+      // capoff jobs: the release tail must EXIST beyond the cap and be audible
+      // somewhere (agent C7/C13: a decaying non-silent tail after the cap)
+      if (r.ok && job.expect && job.expect.beyondCapNonSilent) {
+        const cap = job.expect.beyondCapNonSilent * 44100 * 2; // samples (interleaved)
+        if (rendered.pcm.length <= cap + 4410)
+          r.ok = false, r.reason = `no release tail (length ${(rendered.pcm.length / 2 / 44100).toFixed(3)}s <= cap+0.05s)`;
+        else {
+          let maxTail = 0;
+          for (let i = cap; i < rendered.pcm.length; i++) {
+            const a = Math.abs(rendered.pcm[i]);
+            if (a > maxTail) maxTail = a;
+          }
+          if (maxTail <= 1e-4) r.ok = false, r.reason = 'tail beyond the cap is entirely silent (key-off lost?)';
+        }
+      }
       if (r.ok) { console.log(`PASS ${job.label}: ${r.jsLen} samples identical (${(r.jsLen / 2 / 44100).toFixed(1)}s)`); pass++; }
       else {
         console.log(`FAIL ${job.label}: ${r.reason || `first diff @${r.firstDiff} (frame ${(r.firstDiff / 2 / 44100).toFixed(4)}s) diffs=${r.diffCount} maxDelta=${r.maxDelta}`}`);
