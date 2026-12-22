@@ -38,6 +38,7 @@ function findTool(name) {
   const candidates = [
     process.env[`${name.toUpperCase()}_BIN`],
     join(homedir(), 'flac-local', 'bin', name),
+    '/home/z/my-project/ref-tools/flac-local/bin/' + name,   // sandbox-persistent build
     `/usr/bin/${name}`, `/usr/local/bin/${name}`, name,
   ].filter(Boolean);
   for (const c of candidates) {

@@ -1691,3 +1691,186 @@ the game does; bit-exact by construction. Loop-ON renders are infinite (capped b
 the player (drop PCM older than the window behind the playhead; never the playing
 chunk). Loop-OFF renders stay finite (first pass + tail) — goldens unchanged.
 Audio EXPORTS always use the loop-off (finite once-through) render.
+
+### Session 7 audit — core (agent A)
+
+Auditor: agent A (session-7 core: libsd.js SFX ports, engine.js AmbientEngine +
+rewind logging, fulltrack.js renderers, ambient.js tables). Every finding verified
+against the vendored C (tests/harness/libsd/smf_snd.c, main.c, sh_spu.c,
+libspu_shim.c) and, where possible, the decomp itself
+(/home/z/my-project/ref/silent-hill-decomp: sd_dat.c, sd_call.c, audio_data.USA.inc).
+Tests run on the audited tree: `compare.js --extra` **6/6 PASS** (B2_full 83.0s,
+C_full 110.8s, T_full 96.2s, B2_loopon 170.05s, MAP302_amb 17.03s, MAP302_loopon
+60.05s — all byte-identical, and all three finite renders match the golden LENGTHS
+exactly, not just a prefix), `compare.js --all` 40/40, stress_corpus 40/40,
+modernEngine ALL PASSED.
+
+FINDINGS (ordered by severity):
+
+- **A1 · CRITICAL · js/main.js:345 (makeGate) — gate polarity inverted; loop-ON
+  streaming playback deadlocks at start.** `if (frontier >= need) return;` makes
+  the gate BLOCK the render while it is BEHIND the needed buffer and PASS while it
+  is AHEAD — exactly backwards. runRender awaits the gate (fulltrack.js:134)
+  BEFORE the first onFrontier (line 138), and player.totalFrames only advances via
+  append() inside onFrontier → circular wait: at start frontier=0 < need=66150
+  (1.5 s), so the gate never returns and zero audio is ever delivered.
+  PROVEN live (Node, real renderFullTrack + verbatim makeGate copy + signal passed
+  as main.js does): deliveries=0 after 2.5 s, gate call #1 blocked
+  (frontier=0, need=66150); with the comparison inverted, 45 deliveries (1.5 s)
+  flow and the throttle then idles correctly. Reachable from the UI: ∞ button
+  (index.html:75, main.js:958) → rerenderIfLoaded → playFrom/playFromPaused with
+  `gate: wantLoop ? makeGate(signal) : null` (main.js:438, 756) — status sticks at
+  "rendering…", no audio, until cancelled. Also deadlocks any seek beyond the
+  frontier (pendingSeek branch has the same inverted polarity, main.js:341/345)
+  and the ambient loop-on path. Fix: `if (!p || frontier < need) return;` (wait
+  while far enough ahead, render while behind; keep the null-player pass-through).
+  Not covered by any current test (e2e has no loop-on case) — add one after fixing.
+
+- **A2 · MINOR · js/main.js:403 — START_LEAD (0.8 s) never enforced; `leadFrames`
+  is dead.** leadResolve() fires on the FIRST onFrontier chunk (main.js:435) = one
+  1/30 s step, so playback starts with ~33 ms buffered, not the designed 0.8 s
+  (worklog design decision 3). `leadFrames` is computed and never read. Fix: in
+  onFrontier, `if (total >= leadFrames) leadResolve();` (plus resolve on render
+  completion so short tracks still start).
+
+- **A3 · MINOR · js/core/fulltrack.js:4-30 — header comments still describe the
+  pre-F1 2-pass loop design.** "loop ON: … until the SECOND rewind … playback
+  repeats the segment [t1..t2] forever" (KDT) and "loop segment = [w1, w2] of the
+  voice with the LATEST first wrap" (ambient) contradict the implemented F1
+  streaming model (endCheck=null, loop:null, maxFrames cap). Misleading for
+  maintainers. Fix: rewrite both loop-ON paragraphs to the streaming model.
+
+- **A4 · MINOR · js/core/fulltrack.js:65-67,147-153 — dead `endCheck` 'cut'
+  contract.** No producer returns {type:'cut', frames} (both endChecks return only
+  'tail'|null); the trim-and-break branch is unreachable — a leftover of the
+  pre-F1 design. Fix: remove the 'cut' branch + contract line, or keep it only if
+  a future producer appears.
+
+- **A5 · MINOR · js/core/fulltrack.js:144 vs WORKLOG F1 — the promised "graceful
+  tailed finish" at the 480 s cap is not implemented.** With loop=true and the
+  default maxSeconds=480, maxFrames = 21168000 = exactly 14400 steps, so the
+  plain `break` at line 144 fires at 480.000 s BEFORE the MAX_TOTAL_SECONDS
+  guard (line 159, the only path that sets phase='tail') can run — a hard cut
+  mid-music while the UI shows ∞. F1 explicitly says "capped by the 480 s guard
+  with a graceful tailed finish". Fix: for the loop-on cap, engine.stop() +
+  phase='tail' at the maxFrames break (or lower MAX_TOTAL_SECONDS below any
+  maxSeconds so the guard wins and tails).
+
+- **A6 · INFO · js/core/libsd.js:2326 vs smf_snd.c:1413-1416 — SdUtKeyOnV
+  early-return resets sd_int_flag; the retail driver does not.** C returns -1 on
+  vag==0 with sd_int_flag still true (leaves the VBLANK handler gated until the
+  next SdVoKeyOn/SdVoKeyOff completes); the JS clears it. Unobservable in the port:
+  sd_int_flag is write-only in libsd.js (no reader), and via SdVoKeyOn the flag is
+  reset at smf_snd.c:1293 anyway. Kept as a deliberate, harmless divergence —
+  note it in the header comment.
+
+- **A7 · INFO · js/core/libsd.js:2440-2441 vs smf_snd.c:1320-1325 — SdVoKeyOff
+  omits the duplicated adsr_set/SpuSetKey pair.** The C calls adsr_set +
+  SpuSetKey(SPU_OFF) TWICE per matching voice (and ORs spu_ch_tbl[i] twice,
+  lines 1315/1325); the JS does each once. Both are idempotent here (adsr_set
+  rewrites identical register values; the second key-off re-executes 0 samples in
+  the synchronous SPU), so there is no behavioral difference — the ambient goldens,
+  whose room-stop exercises SdVoKeyOff, are byte-identical. Verbatim-port note
+  only.
+
+- **A8 · INFO · js/core/libsd.js:2291 vs smf_snd.c:1223/1259 — SdVoKeyOn `vc`
+  initialized to 0 when tones==0.** In C, `vc` is uninitialized if the program has
+  no tones (returns garbage); JS deterministically returns 0. UB in the original;
+  the return value only feeds Sd_SfxPlay's voiceIdx bookkeeping. Harmless.
+
+- **A9 · INFO · js/core/engine.js:349,354 — keyOnAudible hardcodes `> 23`**
+  where the C (main.c:312,317) uses `sd_reserved_voice - 1`. Equivalent because
+  load() calls SdSetReservedVoice(24) (engine.js:300), but the C stays generic.
+  Cosmetic.
+
+- **A10 · INFO · js/core/engine.js:295/329 — AmbientEngine.load() does not reset
+  `this.keyed`, and renderSeconds() (line 438) calls keyOnAudible() on every
+  invocation** — a second renderSeconds on the same instance would double-push
+  `keyed` and find no free voices. Unreachable from main.js (fresh engine per
+  render); robustness note only.
+
+- **A11 · INFO · js/core/engine.js:319 vs main.c:354 — depth-guard predicate
+  differs.** JS: `depth !== null && depth !== 20`; C harness: `depth > 0 &&
+  depth != 20`; decomp (sd_call.c:1313-1321): task∈[170,204] && depth != current.
+  No AMBIENT_FILES entry has depth 0 (min 10; the 0 in g_Sd_ReverbDepths is index
+  35 = task 205, beyond the table), so all three agree on every real file. Note
+  only.
+
+- **A12 · INFO · fulltrack.js tail 10 s cap is one step (1/30 s) longer than the
+  C harness.** C counts the key-off step itself as tail step 1 (main.c:277-282);
+  the JS breaks out at the key-off step and starts counting at the next
+  (fulltrack.js:154-158, 170-204). Only matters if a tail ever reaches the 10 s
+  cap without 15 silent steps — none of the three finite goldens does (all match
+  the JS lengths exactly). Benign.
+
+- **A13 · INFO · ambient.js AMBIENT_FILES is USA-named only.** The upload set
+  also contains EUR-named banks (MAP000/MAP100..104/MAP502/MAP604 where USA uses
+  MEP000/MEP100..103/MEP502/MEP604); lookupAmbient returns null for those by
+  design (evidence table is audio_data.USA.inc). Fine for the SLUS-00707 target;
+  worth a user-facing note if EUR files should be accepted.
+
+VERIFIED CORRECT (no divergence found; evidence checked line-by-line):
+
+- libsd.js SdVoKeyOn (2279-2312) / SdUtKeyOnV (2314-2425) / SdVoKeyOff
+  (2427-2446) vs smf_snd.c 1217-1295 / 1371-1537 / 1297-1332: every arithmetic
+  line, the pan law incl. volume_scale=2 and the (0x40-(pan&0x3F)) branch, the
+  ((v*mvol)>>7) and (l_vol*voll)>>7 chains, clamps, mask 0x7019F (= VOLL|VOLR|
+  VOLMODEL|VOLMODER|PITCH|WDSA|ADSR_AMODE|LSAX|ADSR1|ADSR2, decoded against
+  libspu_shim.c sh_set_voice_attr — a_mode/volmode writes are correctly
+  ineffective because AR/VOLMODE* handling matches), loop_addr = vag start,
+  addr = vb_start + Σ(size[i< vag])·8 with the table at (ps<<9)+0x820, the
+  vag_atr indexing quirks ((c·16)+tone in SdVoKeyOn vs (prog·16)+tone in
+  SdUtKeyOnV — both preserved), midi_ch_3=0x20, both do-while polls (they
+  degenerate to single iterations in this synchronous SPU — SpuGetKeyStatus(0)
+  returns -1 in BOTH sh_spu.c:799 and spu.js:726, so the `spu_ch_tbl[vo]==1`
+  quirk exits immediately and cannot loop forever), KEYSTATUS values 0/1/2/3
+  (psyq/libspu.h:47-50), Note2Pitch, mono fold, reverb-voice mode bit 2.
+- engine.js AmbientEngine load path == harness_boot + run_ambient: SdInit
+  sequence, reverb depth 20 init + per-task depth, slot 2 @ 0x27630
+  (AudioType_Ambient=2 and D_800A9FDC[2]=0x27630 verified in the decomp,
+  sd_call.h:101, sd_call.c:1428), keyOnAudible == main.c ambient_key_on
+  line-for-line (voll=(127*127)>>7=126 = Sd_SeVolumeGet full-volume path,
+  sd_call.c:1175-1178 + SD_Init defaults), tick loop == harness_tick (12-tick
+  midi_vsync/SdAutoKeyOffCheck), wrap detection equivalent (C's prev_addr!=0
+  guard ≡ JS's _prevAddrFill; u16 current_address semantics identical —
+  sh_spu.c:543 u16 += 2 vs spu.js:543 &0xFFFF), keyOffAll == the C SdVoKeyOff
+  chain, and the STEP boundary where SdSeqStop/SdVoKeyOff fires matches exactly
+  (C: after sh_spu_advance_to of the step; JS: after engine.advanceTo of the
+  step — ticks (n+1)·58624 ≤ step_end first, in both).
+- fulltrack.js runRender: 1470-frame steps, step sysclk math (exact integers;
+  JS Math.floor == C integer division), onFrontier delta contract +
+  streaming reset (pcmLen=0/reportedLen=0), totalFrames vs pcmLen decoupling,
+  maxFrames break placement, silence threshold 1e-4 ≡ |s16| ≤ 3 (C:
+  >3/<-3 at main.c:218), 15 steps / 10 s cap, tail counters reset on non-silent,
+  trim to floor(maxSeconds·44100) — and the JS finite render LENGTHS equal the
+  C golden lengths exactly (B2 3660300, C 4886280, T 4242420, MAP302 751170
+  frames), so the tail exits agree, not just the prefixes.
+- ambient.js: SD_REVERB_DEPTHS is verbatim sd_dat.c:31-37 (36 values); ALL 36
+  AMBIENT_FILES entries verified against audio_data.USA.inc (task = 160 + row
+  index, cross-checked with sd_call.c:1299 `&g_AudioData[task-160]`) and every
+  depth index (task-170) verified; MAP302 task 182 → depth 60 ✓; COATION/FIRST
+  (tasks 161/162) correctly depth:null (outside the loader's 170..204 window,
+  sd_call.c:1313); BASE(160)/DRILL..SAW(163-169, Weapon type) correctly excluded.
+- KdtEngine.tick rewind logging: all-32-track mf_data_loc_0 decrease detection ==
+  the C's per-step compare (same step boundary fires SdSeqStop; _rewinds times
+  are tick-quantized vs the C's step-quantized — informational only, unused by
+  the F1 renderers).
+
+### Session 7 implementation log (main agent)
+
+SHIPPED (all validated):
+- Ambient standalone-VAB path: ambient.js (AMBIENT_FILES/depth table from g_AudioData+g_Sd_ReverbDepths), AmbientEngine (exact game load: slot 2 @ 0x27630, per-task reverb depth, SdUtKeyOnV chain, key-on = all audible tones), libsd.js SdVoKeyOn/SdUtKeyOnV/SdVoKeyOff verbatim ports. MAP302.VAB drops alone now play (one track).
+- Loop semantics (finding F1): loop ON = unbounded streaming render (driver never stops — exact game behavior), throttled ~1.5 s ahead of the playhead, graceful tailed end at the 480 s cap (capKeyOff); loop OFF = finite once-through + tail (unchanged policy, now golden-validated FULL LENGTH, not just 6 s).
+- Seek/render perf: StreamPlayer (chunked WebAudio streaming, start after 0.8 s lead, instant seek within the frontier, pending-seek beyond waits for the racing render, 90 s retention window); multi-key LRU render cache (mode|authored|layers|loop|track, 192 MB budget, pinned current render).
+- IndexedDB library: files + playlists + meta; refcounted file deletion when the last playlist reference is removed; multiple playlists (create/switch/rename/delete); track rename (layer mapping keyed to the ORIGINAL stem, rename-safe).
+- Viz: piano-roll zoom/pan/auto-follow (pure view transform — cannot pause audio), streaming event/snapshot appends, retention trimming.
+- Copy cleanup: meta/trackMeta noise removed, layer essays removed, short tooltips only.
+- NEW GOLDENS (byte-identical C<->JS): B2_full 83.0 s, C_full 110.8 s, T_full 96.2 s (finite full-length), B2_loopon 170.05 s (stream), MAP302_amb 17.03 s, MAP302_loopon 60.05 s. compare.js --extra: 6/6. Regression compare --all: 40/40. stress_corpus 40/40. modernEngine ALL. sf2 ALL. midi 4450. flac 491 (reference flac 1.4.3 rebuilt from xiph.org at ref-tools/flac-local; test path updated). mp3 48. driverCheck PASS.
+- Harness: run_kdt_finite + run_ambient modes (step-exact mirrors of the JS renderers).
+
+Agent A findings FIXED: A1 gate polarity (CRITICAL, was a proven loop-on deadlock — now `frontier >= need` proceeds), A2 START_LEAD enforced (0.8 s), A5 cap→tailed finish (capKeyOff), A3/A4 docs+dead code.
+
+REMAINING (session 7 continuation):
+- Browser E2E update+run for the new features (rename/persistence/playlists/seek speed/loop/ambient/zoom) — agent transport failed 3x; retry.
+- Visual audit refresh; rapid-next.sh re-run.
+- Agents B (app audit) and C (tests audit) — transport failed; retry.

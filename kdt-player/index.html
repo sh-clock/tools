@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KDT Player</title>
-<meta name="description" content="Play Silent Hill PS1 BGM (.KDT + .VAB): byte-identical hardware emulation or modern float synthesis. Export MIDI, SF2, WAV, FLAC, MP3.">
+<meta name="description" content="Play and export Silent Hill PS1 BGM (.KDT + .VAB).">
 <link rel="stylesheet" href="css/style.css">
 <script src="js/vendor/lame.min.js"></script>
 </head>
@@ -15,8 +15,8 @@
     <h1>KDT <span>Player</span></h1>
   </div>
   <div class="mode">
-    <button id="modeHw" class="active" aria-pressed="true" title="Byte-identical PlayStation SPU emulation">Hardware</button>
-    <button id="modeModern" aria-pressed="false" title="Same driver, modern float synthesis (no console effects)">Modern</button>
+    <button id="modeHw" class="active" aria-pressed="true" title="hardware-accurate">Hardware</button>
+    <button id="modeModern" aria-pressed="false" title="modern synthesis">Modern</button>
   </div>
 </header>
 
@@ -28,12 +28,18 @@
       <input type="file" id="fileInput" multiple accept=".kdt,.KDT,.vab,.VAB,.vh,.VH,.vb,.VB" hidden>
     </div>
     <div class="panel">
+      <div class="plbar">
+        <select id="plSelect" aria-label="playlist"></select>
+        <button id="plAdd" title="new playlist">＋</button>
+        <button id="plRename" title="rename playlist">✎</button>
+        <button id="plDel" title="delete playlist">🗑</button>
+      </div>
       <div class="panel-title">Playlist <span class="hint" id="plCount"></span></div>
       <div id="playlist" class="playlist"><div class="empty">Drop .KDT + .VAB pairs</div></div>
     </div>
-    <div class="panel">
+    <div class="panel" id="layersWrap">
       <div class="panel-title">Layers</div>
-      <div id="layerPanel" class="layers"><div class="empty">load a track</div></div>
+      <div id="layerPanel" class="layers"></div>
       <label class="chk"><input type="checkbox" id="chkAuthored"> Raw volumes</label>
     </div>
   </section>
@@ -43,7 +49,13 @@
       <div id="trackTitle">—</div>
       <div id="trackMeta">drop a KDT + .VAB pair</div>
     </div>
-    <div class="vizroll-wrap"><canvas id="vizRoll"></canvas></div>
+    <div class="vizroll-wrap"><canvas id="vizRoll"></canvas>
+      <div class="zoomctl">
+        <button id="zoomIn" title="zoom in">＋</button>
+        <button id="zoomOut" title="zoom out">－</button>
+        <button id="zoomFit" title="fit">⤢</button>
+      </div>
+    </div>
     <div class="vizrow">
       <div class="vizvoices-wrap"><canvas id="vizVoices"></canvas></div>
       <div class="vizspec-wrap"><canvas id="vizSpec"></canvas></div>
@@ -60,6 +72,7 @@
         <button id="btnPlay" class="primary" title="play/pause (Space)" disabled>▶</button>
         <button id="btnNext" title="next">⏭</button>
         <button id="btnRepeat" class="tgl" title="repeat" aria-pressed="false">↻</button>
+        <button id="btnLoop" class="tgl" title="loop as the game does" aria-pressed="false">∞</button>
         <label class="vol" title="volume"><input type="range" id="volMaster" min="0" max="100" value="90" aria-label="volume"></label>
       </div>
     </div>

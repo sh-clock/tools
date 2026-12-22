@@ -9,6 +9,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HwEngine } from '../../js/core/engine.js';
 import { detectSongSet, LayerConfig } from '../../js/core/layers.js';
+import { renderFullTrack, renderAmbient } from '../../js/core/fulltrack.js';
 
 function readWav(path) {
   const d = readFileSync(path);
@@ -66,6 +67,100 @@ function compare(kdtPath, vabPath, goldenPath, seconds) {
     jsSample: firstDiff >= 0 ? [out[firstDiff], out[firstDiff + 1]] : null,
     goldSample: firstDiff >= 0 ? [golden[firstDiff], golden[firstDiff + 1]] : null,
   };
+}
+
+async function compareRendered(rendered, goldenPath, label) {
+  const golden = readWav(goldenPath);
+  // rendered.pcm is Float32 ±1; convert to Int16 with the shared rounding
+  const out = new Int16Array(rendered.pcm.length);
+  for (let i = 0; i < rendered.pcm.length; i++) {
+    let x = rendered.pcm[i];
+    if (Number.isNaN(x)) x = 0;
+    if (x < -1) x = -1; else if (x > 0.999969482) x = 0.999969482;
+    out[i] = Math.round(x * 32768);
+  }
+  if (golden.length === 0) return { ok: false, reason: 'golden is empty', label };
+  if (golden.length < out.length) return { ok: false, reason: `golden truncated (${golden.length} < ${out.length})`, label };
+  let firstDiff = -1, diffCount = 0, maxDelta = 0;
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] !== golden[i]) {
+      if (firstDiff < 0) firstDiff = i;
+      diffCount++;
+      const dd = Math.abs(out[i] - golden[i]);
+      if (dd > maxDelta) maxDelta = dd;
+    }
+  }
+  return {
+    ok: firstDiff < 0, label,
+    jsLen: out.length, goldenLen: golden.length,
+    firstDiff, diffCount, maxDelta,
+  };
+}
+
+if (process.argv[2] === '--extra') {
+  // session-7 goldens: full finite renders, loop-on streams, ambient bank
+  const SND = process.env.KDT_SND_DIR || resolve(dirname(fileURLToPath(import.meta.url)), '../../../../PoC/input/SND');
+  const GOLD = process.env.KDT_GOLD_DIR || resolve(dirname(fileURLToPath(import.meta.url)), '../harness/golden');
+  const UP = '/home/z/my-project/upload';
+  const jobs = [
+    {
+      label: 'B2_full (finite loop-off)',
+      run: () => renderFullTrack({
+        kdt: new Uint8Array(readFileSync(`${SND}/B2.KDT`)), vab: new Uint8Array(readFileSync(`${SND}/B2.VAB`)),
+        layerConfig: new LayerConfig(3, 0x7F, false), mode: 'hw', loop: false,
+      }),
+      golden: `${GOLD}/B2_full.wav`,
+    },
+    {
+      label: 'C_full (finite loop-off)',
+      run: () => renderFullTrack({
+        kdt: new Uint8Array(readFileSync(`${SND}/C.KDT`)), vab: new Uint8Array(readFileSync(`${SND}/C.VAB`)),
+        layerConfig: new LayerConfig(4, 0x7F, false), mode: 'hw', loop: false,
+      }),
+      golden: `${GOLD}/C_full.wav`,
+    },
+    {
+      label: 'T_full (finite loop-off)',
+      run: () => renderFullTrack({
+        kdt: new Uint8Array(readFileSync(`${SND}/T.KDT`)), vab: new Uint8Array(readFileSync(`${SND}/T.VAB`)),
+        layerConfig: new LayerConfig(29, 0x7F, false), mode: 'hw', loop: false,
+      }),
+      golden: `${GOLD}/T_full.wav`,
+    },
+    {
+      label: 'B2_loopon (stream 170.05s)',
+      run: () => renderFullTrack({
+        kdt: new Uint8Array(readFileSync(`${SND}/B2.KDT`)), vab: new Uint8Array(readFileSync(`${SND}/B2.VAB`)),
+        layerConfig: new LayerConfig(3, 0x7F, false), mode: 'hw', loop: true, maxSeconds: 170.05,
+      }),
+      golden: `${GOLD}/B2_loopon.wav`,
+    },
+    {
+      label: 'MAP302_amb (ambient finite)',
+      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: 60, mode: 'hw', loop: false }),
+      golden: `${GOLD}/MAP302_amb.wav`,
+    },
+    {
+      label: 'MAP302_loopon (ambient stream 60.05s)',
+      run: () => renderAmbient({ vab: new Uint8Array(readFileSync(`${UP}/MAP302.VAB`)), depth: 60, mode: 'hw', loop: true, maxSeconds: 60.05 }),
+      golden: `${GOLD}/MAP302_loopon.wav`,
+    },
+  ];
+  let pass = 0;
+  for (const job of jobs) {
+    try {
+      const rendered = await job.run();
+      const r = await compareRendered(rendered, job.golden, job.label);
+      if (r.ok) { console.log(`PASS ${job.label}: ${r.jsLen} samples identical (${(r.jsLen / 2 / 44100).toFixed(1)}s)`); pass++; }
+      else {
+        console.log(`FAIL ${job.label}: ${r.reason || `first diff @${r.firstDiff} (frame ${(r.firstDiff / 2 / 44100).toFixed(4)}s) diffs=${r.diffCount} maxDelta=${r.maxDelta}`}`);
+      }
+    } catch (e) {
+      console.log(`FAIL ${job.label}: threw ${e && e.message}`);
+    }
+  }
+  console.log(`${pass}/${jobs.length} passed`);
+  process.exit(pass === jobs.length ? 0 : 1);
 }
 
 if (process.argv[2] === '--all') {

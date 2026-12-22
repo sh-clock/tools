@@ -1,15 +1,21 @@
-// main.js — KDT Player application: dropzone, playlist, transport, exports, viz.
+// main.js — KDT Player application: library, playlists, transport, exports, viz.
 //
-// Playback architecture (session 6): every playback is a deterministic
-// full-track offline render (js/core/fulltrack.js — until the first loop-back
-// or SEQ_END + release tail), cached, then streamed from the buffer by
-// js/audio/player.js. Seek/scrub is instant and exact; exports reuse the
-// render. HW and Modern modes share the whole pipeline (same driver; the
-// engines differ only in the synthesis backend).
+// Playback architecture (session 7): every playback is a deterministic render
+// streamed through WebAudio as it is produced:
+//   - loop OFF: a FINITE render (first loop-back + release tail, or the
+//     ambient room-stop + tail); playback starts after ~0.8 s of lead while
+//     the render continues to completion in the background; completed renders
+//     are cached (multi-key LRU by mode|authored|layers|loop|track).
+//   - loop ON: the render never stops the driver — it streams indefinitely,
+//     throttled to stay ~1.5 s ahead of the playhead (exact game behavior;
+//     WORKLOG finding F1). A retention window bounds memory.
+// Seek works anywhere already rendered (instant); beyond the frontier the
+// render races ahead and the seek applies when it arrives.
 
-import { renderFullTrack, floatToInt16 } from './core/fulltrack.js';
-import { BufferPlayer } from './audio/player.js';
+import { renderFullTrack, renderAmbient, floatToInt16 } from './core/fulltrack.js';
+import { StreamPlayer } from './audio/player.js';
 import { LayerConfig, detectSongSet, SONG_LAYER_CHANNELS } from './core/layers.js';
+import { Library } from './library.js';
 import { VabHdr } from './core/libsd.js';
 import { Visualizer } from './viz/visualizer.js';
 import { exportMidi } from './export/midiExport.js';
@@ -21,59 +27,48 @@ import { encodeWav } from './export/wav.js';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => document.querySelectorAll(s);
 
+const SAMPLE_RATE = 44100;
+const START_LEAD = 0.8;         // seconds of lead before playback starts
+const CACHE_MAX_BYTES = 192 * 1024 * 1024;
+
 const state = {
-  playlist: [],       // {id, name, kdt, vab, info, duration?}
-  current: -1,
-  mode: 'hw',         // 'hw' | 'modern'
+  lib: null,             // Library
+  currentId: null,       // playing/selected file id
+  currentSet: 0,
+  mode: 'hw',
+  loop: false,
   volume: 0.9,
   shuffle: false,
-  repeat: 'off',      // 'off' | 'one' | 'all'
-  layerMask: 0x7F,    // layers 1..7 enabled (game max-tension state)
-  authored: false,    // raw authored playback (no layer overrides)
-  currentSet: 0,
-  cache: null,        // {key, rendered} — the single kept render
-  _render: null,      // in-flight render {key, gen, signal, promise}
-  pendingRestore: null, // {pos, playing} — intent held across an in-flight re-render
-  gen: 0,             // generation counter (async supersede guard)
+  repeat: 'off',
+  layerMask: 0x7F,
+  authored: false,
+  cache: new Map(),      // key -> {rendered, lastUsed}
+  _render: null,         // in-flight playback render
+  _exportRender: null,   // in-flight export render (independent flight)
+  pendingRestore: null,  // {pos, playing} held across an in-flight re-render
+  pendingSeek: null,     // frames — a seek beyond the frontier, waiting for data
+  gen: 0,
   rendering: false,
   renderingGen: 0,
   ctx: null,
   player: null,
   raf: 0,
-  seeking: false,     // user is dragging the seek slider
+  seeking: false,
+  frontier: 0,           // frames rendered for the current stream
+  pinnedRendered: null,  // the currently-playing rendered object (never evicted)
 };
-window.__state = state; // debug/introspection hook (also used by tests)
 
 let viz;
-let vizSong = null;   // rendered object currently shown by the viz
-let nextId = 1;
+let vizSong = null;
 
 // ---------------------------------------------------------------- utils
 function fmtTime(s) {
+  if (!Number.isFinite(s)) return '0:00';
   s = Math.max(0, s);
   const m = Math.floor(s / 60);
   const ss = Math.floor(s % 60);
   return `${m}:${ss.toString().padStart(2, '0')}`;
 }
-
-function kdtInfo(bytes) {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset);
-  const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-  if (magic === 'KDT1' || magic === 'KDT ') {
-    return { magic, size: dv.getUint32(4, true), tickdiv: dv.getUint32(8, true), tracks: dv.getUint32(12, true) };
-  }
-  return { magic, size: bytes.length, tickdiv: 0, tracks: 0 };
-}
-
-function download(bytes, name, mime = 'application/octet-stream') {
-  const blob = new Blob([bytes], { type: mime });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-}
-
 function baseName(n) { return n.replace(/\.[^.]+$/, ''); }
 function stem(n) { return baseName(n).toUpperCase(); }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -88,200 +83,189 @@ function toast(msg, kind = 'ok') {
 }
 function setStatus(msg) { $('#exportStatus').textContent = msg; }
 
-// ---------------------------------------------------------------- playlist
-/** ONE drop path for the whole window (the dropzone is visual only — this is
- *  what fixed the double-add bug: the old page handled the same drop event
- *  twice, once on #dropzone and once on window). */
-function addFiles(files) {
-  const kdts = [], vabs = [];
-  const reasons = [];   // collected (a single toast() call overwrites earlier ones)
-  for (const f of files) {
-    const upper = f.name.toUpperCase();
-    if (upper.endsWith('.KDT')) kdts.push(f);
-    else if (upper.endsWith('.VAB') || upper.endsWith('.VH') || upper.endsWith('.VB')) vabs.push(f);
-    else reasons.push(`${f.name}: not a KDT/VAB file`);
-  }
-  // concatenate split banks (.VH header + .VB body with matching stems)
-  for (let i = vabs.length - 1; i >= 0; i--) {
-    const f = vabs[i];
-    if (!f.name.toUpperCase().endsWith('.VH')) continue;
-    const base = stem(f.name);
-    const j = vabs.findIndex(x => x !== f && x.name.toUpperCase().endsWith('.VB') && stem(x.name) === base);
-    if (j >= 0) {
-      const vb = vabs[j];
-      vabs.splice(Math.max(i, j), 1);
-      vabs.splice(Math.min(i, j), 1);
-      vabs.push({ name: base + '.VAB', _concat: [f, vb] });
-    }
-  }
-  // pair by stem first; leftovers pair in drop order
-  const items = [];
-  const usedVab = new Set();
-  for (const k of kdts) {
-    const base = stem(k.name);
-    let v = vabs.find(x => !usedVab.has(x) && stem(x.name) === base);
-    if (v) usedVab.add(v);
-    items.push({ kdt: k, vab: v });
-  }
-  const leftover = vabs.filter(x => !usedVab.has(x));
-  for (const it of items) {
-    if (!it.vab && leftover.length) it.vab = leftover.shift();
-  }
-  for (const v of leftover) {
-    if (!kdts.length) items.push({ kdt: null, vab: v });
-  }
+// ---------------------------------------------------------------- library/ui
+function currentPlaylist() { return state.lib ? state.lib.currentPlaylist() : null; }
+function currentTrack() {
+  const pl = currentPlaylist();
+  if (!pl || !state.currentId || !pl.items.includes(state.currentId)) return null;
+  return state.lib.files.get(state.currentId) || null;
+}
+function playlistTracks() {
+  const pl = currentPlaylist();
+  if (!pl) return [];
+  return pl.items.map(id => state.lib.files.get(id)).filter(Boolean);
+}
 
+function addFiles(files) {
   (async () => {
-    let added = 0;
-    for (const it of items) {
-      const kdtBytes = it.kdt ? new Uint8Array(await it.kdt.arrayBuffer()) : null;
-      let vabBytes = null;
-      if (it.vab) {
-        if (it.vab._concat) {
-          const a = new Uint8Array(await it.vab._concat[0].arrayBuffer());
-          const b = new Uint8Array(await it.vab._concat[1].arrayBuffer());
-          vabBytes = new Uint8Array(a.length + b.length);
-          vabBytes.set(a); vabBytes.set(b, a.length);
-        } else vabBytes = new Uint8Array(await it.vab.arrayBuffer());
-      }
-      if (!kdtBytes || !vabBytes) { reasons.push(`need a .KDT + .VAB pair`); continue; }
-      // validate
-      const m = String.fromCharCode(kdtBytes[0], kdtBytes[1], kdtBytes[2], kdtBytes[3]);
-      if (m !== 'KDT1' && m !== 'KDT ') { reasons.push(`${it.kdt.name}: not a KDT file`); continue; }
-      if (kdtBytes.length < 0x10) { reasons.push(`${it.kdt.name}: KDT too small`); continue; }
-      const tracks = new DataView(kdtBytes.buffer, kdtBytes.byteOffset).getUint32(12, true);
-      if (tracks > 32) { reasons.push(`${it.kdt.name}: invalid track count ${tracks}`); continue; }
-      if (vabBytes[0] !== 0x70) { reasons.push(`${it.vab.name}: not a VAB file`); continue; }
-      // the VAB body must exist: the file must cover the header (0xA20 +
-      // ps*0x200, exactly as the engine computes it) plus at least one ADPCM
-      // block — a lone .VH (header-only) fails here
-      {
-        const vh = VabHdr.read(vabBytes, 0);
-        const vhSize = 0xA20 + vh.ps * 0x200;
-        if (vabBytes.length < vhSize + 16) {
-          reasons.push(`${it.vab.name}: VAB body missing (header-only file?)`);
-          continue;
-        }
-      }
-      state.playlist.push({
-        id: nextId++,
-        name: baseName(it.kdt.name),
-        kdt: kdtBytes, vab: vabBytes,
-        info: kdtInfo(kdtBytes),
-        duration: 0,
-      });
-      added++;
-    }
-    if (added) {
+    const { added, rejects } = await state.lib.addFiles(files);
+    if (added.length) {
+      renderPlaylistBar();
       renderPlaylist();
-      toast(added > 1
-        ? `Added ${added} tracks${reasons.length ? ' · ' + reasons.length + ' skipped (' + reasons[0] + ')' : ''}`
-        : `Added 1 track${reasons.length ? ' · ' + reasons[0] : ''}`);
-      if (state.current < 0) select(0);
-    } else if (reasons.length) {
-      toast(reasons[0], 'bad');
+      toast(added.length > 1
+        ? `Added ${added.length} tracks${rejects.length ? ' · ' + rejects[0] : ''}`
+        : `Added ${added[0].name}${rejects.length ? ' · ' + rejects[0] : ''}`);
+      if (!state.currentId || !currentTrack()) select(added[0].id);
+    } else if (rejects.length) {
+      toast(rejects[0], 'bad');
     }
   })();
 }
 
-function removeItem(id) {
-  const i = state.playlist.findIndex(t => t.id === id);
-  if (i < 0) return;
-  if (i === state.current) state.cache = null;   // the cached render belongs to this track
-  state.playlist.splice(i, 1);
-  if (state.current === i) {
-    // settle the new current FIRST (an empty playlist must disable transport,
-    // not leave the removed song's data on screen)
-    state.current = state.playlist.length ? Math.min(i, state.playlist.length - 1) : -1;
-    state.pendingRestore = null;
-    stopPlayback();
-    if (state.current >= 0) {
-      select(state.current);
-    } else {
-      $('#trackTitle').textContent = '—';
-      $('#trackMeta').textContent = 'drop a KDT + .VAB pair';
-      $('#layerPanel').innerHTML = '<div class="empty">load a track</div>';
-      viz.setSong({ events: [], duration: 0.001, snapshots: [] });
-      vizSong = null;
+function removeCurrentFromPlaylist(id) {
+  const pl = currentPlaylist();
+  if (!pl) return;
+  (async () => {
+    const wasCurrent = id === state.currentId;
+    if (wasCurrent) {
+      state.gen++;
+      cancelInFlightRender();
+      if (state.player) state.player.stop();
+      state.pendingRestore = null;
+      state.pendingSeek = null;
+      state.cache.delete(renderKeyFor(id));
+      state.currentId = null;
     }
-  } else if (state.current > i) {
-    state.current--;
-  }
-  renderPlaylist();
+    const { deletedFile } = await state.lib.removeTrack(pl.id, id);
+    if (wasCurrent) {
+      const tracks = playlistTracks();
+      if (tracks.length) select(tracks[Math.min(tracks.length - 1, playlistIndexBefore(pl, id))].id);
+      else clearNowPlaying();
+    }
+    renderPlaylistBar();
+    renderPlaylist();
+    if (deletedFile) toast('Track deleted');
+  })();
+}
+function playlistIndexBefore(pl, id) {
+  const i = pl.items.indexOf(id);
+  return Math.max(0, i - 1);
 }
 
-function trackRowClass(i) {
+function clearNowPlaying() {
+  $('#trackTitle').textContent = '—';
+  $('#trackMeta').textContent = '';
+  $('#layerPanel').innerHTML = '';
+  viz.setSong({ events: [], duration: 0.001, snapshots: [] });
+  vizSong = null;
+  updateTransport();
+}
+
+function trackRowClass(t) {
   let cls = 'track';
-  if (i === state.current) cls += ' active';
-  if (i === state.current && state.player && state.player.playing) cls += ' playing';
+  if (t.id === state.currentId) cls += ' active';
+  if (t.id === state.currentId && state.player && state.player.playing) cls += ' playing';
   return cls;
 }
 
 function renderPlaylist() {
   const el = $('#playlist');
-  $('#plCount').textContent = state.playlist.length ? `${state.playlist.length}` : '';
-  if (!state.playlist.length) {
+  const tracks = playlistTracks();
+  $('#plCount').textContent = tracks.length ? `${tracks.length}` : '';
+  if (!tracks.length) {
     el.innerHTML = '<div class="empty">Drop .KDT + .VAB pairs</div>';
     return;
   }
   el.innerHTML = '';
-  state.playlist.forEach((t, i) => {
+  tracks.forEach((t, i) => {
     const row = document.createElement('div');
-    row.className = trackRowClass(i);
+    row.className = trackRowClass(t);
     row.dataset.id = t.id;
-    row.draggable = true;   // playlist drag-reorder (dragstart below)
+    row.draggable = true;
+    const dur = t.duration ? fmtTime(t.duration) : '';
     row.innerHTML = `
       <span class="tnum">${i + 1}</span>
-      <span class="tname" title="${esc(t.name)}.KDT + .VAB">${esc(t.name)}</span>
+      <span class="tname" title="${esc(t.name)}">${esc(t.name)}</span>
       <span class="eq"><i></i><i></i><i></i></span>
-      <span class="tmeta">${t.duration ? fmtTime(t.duration) : ''}</span>
+      <span class="tmeta">${dur}</span>
       <button class="tdel" title="remove">✕</button>`;
     row.addEventListener('click', (e) => {
-      if (e.target.classList.contains('tdel')) { removeItem(t.id); return; }
-      select(i);
-      playFrom(0);          // modern player behavior: click plays
+      if (e.target.classList.contains('tdel')) { removeCurrentFromPlaylist(t.id); return; }
+      if (row.querySelector('.renaming')) return;         // inline rename in progress
+      select(t.id);
+      playFrom(0);
+    });
+    row.addEventListener('dblclick', (e) => {
+      if (e.target.classList.contains('tdel')) return;
+      startRename(row, t);
     });
     row.addEventListener('dragstart', (e) => {
-      if (e.dataTransfer.files && e.dataTransfer.files.length) return;  // file drops are not reorders
+      if (e.dataTransfer.files && e.dataTransfer.files.length) return;
       e.dataTransfer.setData('text/plain', String(t.id));
     });
     row.addEventListener('dragover', (e) => e.preventDefault());
     row.addEventListener('drop', (e) => {
       e.preventDefault();
-      // a FILE drop on a row is an add, not a reorder (the row handler must
-      // not swallow it — audit round 3, agent H finding 5)
       if (e.dataTransfer.files && e.dataTransfer.files.length) {
         e.stopPropagation();
         addFiles(e.dataTransfer.files);
         return;
       }
       e.stopPropagation();
-      const dragId = parseInt(e.dataTransfer.getData('text/plain'));
-      const from = state.playlist.findIndex(x => x.id === dragId);
-      const to = state.playlist.findIndex(x => x.id === t.id);
-      if (from >= 0 && to >= 0 && from !== to) {
-        const [m] = state.playlist.splice(from, 1);
-        state.playlist.splice(to, 0, m);
-        if (state.current === from) state.current = to;
-        else if (from < state.current && to >= state.current) state.current--;
-        else if (from > state.current && to <= state.current) state.current++;
-        renderPlaylist();
+      const fromId = e.dataTransfer.getData('text/plain');
+      if (state.lib.files.has(fromId) && fromId !== t.id) {
+        const pl = currentPlaylist();
+        const wasCurrent = state.currentId;
+        state.lib.moveTrack(pl.id, fromId, t.id).then(() => { renderPlaylist(); updateTransport(); });
       }
     });
     el.appendChild(row);
   });
 }
 
+function startRename(row, t) {
+  const nameEl = row.querySelector('.tname');
+  if (!nameEl || row.querySelector('.renaming')) return;
+  const input = document.createElement('input');
+  input.className = 'renaming';
+  input.value = t.name;
+  input.setAttribute('aria-label', 'rename track');
+  nameEl.replaceWith(input);
+  row.classList.add('renaming-row');
+  input.focus();
+  input.select();
+  const commit = (save) => {
+    const v = input.value.trim();
+    input.replaceWith(nameEl);
+    row.classList.remove('renaming-row');
+    if (save && v && v !== t.name) {
+      state.lib.renameTrack(t.id, v).then(() => {
+        renderPlaylist();
+        if (t.id === state.currentId) { $('#trackTitle').textContent = v; }
+        toast('Renamed');
+      });
+    } else {
+      renderPlaylist();
+    }
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') commit(true);
+    else if (e.key === 'Escape') commit(false);
+    e.stopPropagation();
+  });
+  input.addEventListener('blur', () => commit(true));
+  input.addEventListener('click', (e) => e.stopPropagation());
+}
+
+function renderPlaylistBar() {
+  const sel = $('#plSelect');
+  const pls = state.lib.playlists;
+  const cur = currentPlaylist();
+  sel.innerHTML = pls.map(p => `<option value="${p.id}" ${p.id === cur?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+  $('#plDel').disabled = pls.length <= 1;
+  $('#plCount').textContent = currentPlaylist()?.items.length ? `${currentPlaylist().items.length}` : '';
+}
+
 // ---------------------------------------------------------------- playback
 function ensureAudio() {
   if (!state.ctx) {
     state.ctx = new (window.AudioContext || window.webkitAudioContext)();
-    state.player = new BufferPlayer(state.ctx);
+    state.player = new StreamPlayer(state.ctx);
     state.player.setVolume(state.volume);
     state.player.onended = () => {
       if (state.repeat === 'one') { playFrom(0); return; }
       if (state.repeat === 'all') { next(true); return; }
-      if (state.current < state.playlist.length - 1) { next(true); return; }
+      if (nextIndexAhead()) { next(true); return; }
       cancelRaf();
       updateTransport();
       renderPlaylist();
@@ -296,13 +280,18 @@ function currentLayerConfig() {
   return new LayerConfig(state.currentSet, state.layerMask, state.authored);
 }
 
-function renderKey() {
-  const t = state.playlist[state.current];
+function renderKeyFor(id) {
+  const t = id ? state.lib.files.get(id) : null;
   if (!t) return null;
-  return `${state.mode}|${state.authored ? 1 : 0}|${state.layerMask}|${t.id}`;
+  return `${state.mode}|${state.authored ? 1 : 0}|${state.layerMask}|${state.loop ? 1 : 0}|${t.id}`;
+}
+function renderKey() { return renderKeyFor(state.currentId); }
+function exportKeyFor(id) {
+  const t = id ? state.lib.files.get(id) : null;
+  if (!t) return null;
+  return `${state.mode}|${state.authored ? 1 : 0}|${state.layerMask}|0|${t.id}`;
 }
 
-/** Per-row render progress text, looked up by track ID (survives reorders). */
 function setRowStatus(id, text) {
   const row = $(`#playlist .track[data-id="${id}"]`);
   if (!row) return;
@@ -310,7 +299,6 @@ function setRowStatus(id, text) {
   if (meta) meta.textContent = text;
 }
 
-/** Cancel any in-flight render (supersede / stop). */
 function cancelInFlightRender() {
   if (state._render) {
     state._render.signal.cancelled = true;
@@ -318,114 +306,223 @@ function cancelInFlightRender() {
   }
 }
 
-/** Render the current track fully (deterministic); caches the result.
- *
- *  Single-flight: at most one render runs at a time. Same-key requests while
- *  the matching render is in flight AWAIT it (dedup — export during playback
- *  render reuses it). A newer generation CANCELS the in-flight render at its
- *  next step boundary and starts fresh; the cancelled promise rejects with
- *  RenderCancelled, which callers treat as a silent no-op. */
-async function ensureRendered(label = '') {
-  const t = state.playlist[state.current];
-  if (!t) throw new Error('no track');
-  const key = renderKey();
-  if (state.cache && state.cache.key === key) return state.cache.rendered;
-
-  // dedup: same key, not cancelled, still the current generation
-  const infl = state._render;
-  if (infl && infl.key === key && !infl.signal.cancelled && infl.gen === state.gen) {
-    const r = await infl.promise;   // may throw RenderCancelled if superseded later
-    if (state.cache && state.cache.key === key) return r; // completed by the owner
-    return r;                        // owner finished but was superseded after — value is valid for this key
-  }
-
-  // supersede: cancel whatever is in flight, start a fresh render
-  cancelInFlightRender();
-  const gen = state.gen;
-  state.rendering = true;
-  state.renderingGen = gen;
-  updateTransport();
-  const trackId = t.id;
-  setStatus(`${label}rendering…`);
-  setRowStatus(trackId, '…');
-  const signal = { cancelled: false };
-  const promise = (async () => {
-    return await renderFullTrack({
-      kdt: t.kdt, vab: t.vab,
-      layerConfig: currentLayerConfig(),
-      mode: state.mode,
-      signal,
-      onProgress: (p) => {
-        if (state.gen !== gen) return;
-        setRowStatus(trackId, p.phase === 'tail' ? 'tail…' : fmtTime(p.seconds));
-        setStatus(`${label}${p.phase === 'tail' ? 'release tail…' : 'rendering ' + fmtTime(p.seconds)}`);
-      },
-      onYield: () => new Promise(r => setTimeout(r, 0)),
-    });
-  })();
-  state._render = { key, gen, signal, promise };
-
-  let rendered;
-  try {
-    rendered = await promise;
-  } catch (e) {
-    if (state._render && state._render.promise === promise) state._render = null;
-    if (e && e.message === 'render cancelled') {
-      if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
-      throw e;                       // callers treat as a silent no-op
+function cachePut(key, rendered) {
+  state.cache.set(key, { rendered, lastUsed: Date.now() });
+  // LRU eviction by byte budget (never the pinned/current render)
+  let total = 0;
+  for (const e of state.cache.values()) total += e.rendered.pcm.length * 4;
+  while (total > CACHE_MAX_BYTES && state.cache.size > 1) {
+    let oldest = null, oldestT = Infinity;
+    for (const [k, e] of state.cache) {
+      if (e.rendered === state.pinnedRendered) continue;
+      if (e.lastUsed < oldestT) { oldestT = e.lastUsed; oldest = k; }
     }
-    // real error: the render is dead — we own the flag unless a newer
-    // generation took over; clean up so the transport never bricks
-    if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
-    throw e;
+    if (!oldest) break;
+    total -= state.cache.get(oldest).rendered.pcm.length * 4;
+    state.cache.delete(oldest);
   }
-  if (state._render && state._render.promise === promise) state._render = null;
-  if (state.gen !== gen) {
-    // superseded by a newer generation; if nothing newer owns the flag, clear it
-    if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
-    return rendered;
-  }
-  state.cache = { key, rendered };
-  t.duration = rendered.duration;
-  setRowStatus(trackId, fmtTime(rendered.duration));
-  if (state.renderingGen === gen) state.rendering = false;
-  setStatus('ready');
-  updateTransport();
-  return rendered;
+}
+function cacheGet(key) {
+  const e = state.cache.get(key);
+  if (e) { e.lastUsed = Date.now(); return e.rendered; }
+  return null;
 }
 
-/** Play the current track from `sec`. Safe to call while another render is
- *  in flight — the newer call supersedes (gen counter, cancel + restart). */
+/** Per-step throttle for loop-ON streaming renders: keep ~1.5 s ahead of the
+ *  playhead (and race to any pending seek beyond the frontier). */
+function makeGate(signal) {
+  return async () => {
+    for (;;) {
+      if (signal.cancelled) return;
+      const p = state.player;
+      if (!p) return;
+      const frontier = p.totalFrames;
+      let need = 0;
+      if (state.pendingSeek != null && state.pendingSeek > frontier) {
+        need = state.pendingSeek + Math.round(0.3 * SAMPLE_RATE);
+      } else {
+        need = Math.round(p.positionSeconds * SAMPLE_RATE) + Math.round(1.5 * SAMPLE_RATE);
+      }
+      // proceed while the frontier is far enough ahead; idle otherwise
+      if (frontier >= need) return;
+      await new Promise(r => setTimeout(r, 120));
+    }
+  };
+}
+
+/** The render entry for a track; returns the in-flight record. */
+function startTrackRender(t, { loop, streaming, gate, onFrontier, onLiveEvents, onSnapshot, signal, onProgress, onYield }) {
+  const capKeyOff = loop && streaming;   // player streams end gracefully at the cap
+  if (t.kind === 'ambient') {
+    return renderAmbient({
+      vab: t._bytes.vab, depth: t.ambient ? t.ambient.depth : null,
+      mode: state.mode, loop, streaming, gate, capKeyOff,
+      onFrontier, onLiveEvents, onSnapshot, signal, onProgress, onYield,
+    });
+  }
+  return renderFullTrack({
+    kdt: t._bytes.kdt, vab: t._bytes.vab, layerConfig: currentLayerConfig(),
+    mode: state.mode, loop, streaming, gate, capKeyOff,
+    onFrontier, onLiveEvents, onSnapshot, signal, onProgress, onYield,
+  });
+}
+
+async function hydrateTrack(t) {
+  if (t._bytes) return t._bytes;
+  t._bytes = await state.lib.hydrate(t.id);
+  return t._bytes;
+}
+
+/** Play the current track from `sec`. Supersedes any in-flight render. */
 async function playFrom(sec) {
-  if (state.current < 0) return;
+  const t = currentTrack();
+  if (!t) return;
   ensureAudio();
   const gen = ++state.gen;
   cancelInFlightRender();
-  stopSourcesOnly();
+  if (state.player) state.player.stop();
+  state.pendingSeek = null;
   try {
-    const rendered = await ensureRendered();
+    await hydrateTrack(t);
     if (state.gen !== gen) return;
-    if (vizSong !== rendered) {
-      viz.setSong(rendered);
-      vizSong = rendered;
+    const key = renderKey();
+    const wantLoop = state.loop;
+
+    // cache hit: full render already available
+    const cached = wantLoop ? null : cacheGet(key);
+    if (cached) {
+      if (vizSong !== cached) { viz.setSong(cached); vizSong = cached; }
+      state.pinnedRendered = cached;
+      state.player.load(cached);
+      state.player.setVolume(state.volume);
+      state.player.play(sec || 0);
+      applyAfterPlay(cached, sec);
+      return;
     }
-    state.player.load(rendered);
-    state.player.setVolume(state.volume);
-    state.player.play(sec || 0);
-    state.pendingRestore = null;      // the intent has been applied
-    $('#seek').disabled = false;
-    $('#timeTotal').textContent = fmtTime(rendered.duration);
-    $('#seek').max = 1000;
-    setStatus('ready');
+
+    // (re)render — streamed; playback starts after the first lead
+    const signal = { cancelled: false };
+    const trackId = t.id;
+    const leadFrames = Math.round(START_LEAD * SAMPLE_RATE);
+    let leadResolve = null;
+    const leadPromise = new Promise(r => { leadResolve = r; });
+    const events = [];
+    const snapshots = [];
+    let liveObj = null;
+    const ensureLive = () => {
+      if (!liveObj) {
+        liveObj = { pcm: null, sampleRate: SAMPLE_RATE, duration: 0, loop: null, events, snapshots, kind: t.kind, engine: state.mode };
+        viz.setSong(liveObj);
+        vizSong = liveObj;
+      }
+      return liveObj;
+    };
+    setStatus('rendering…');
+    setRowStatus(trackId, '…');
+    state.rendering = true;
+    state.renderingGen = gen;
     updateTransport();
-    renderPlaylist();
+    const onFrontier = (chunk, total) => {
+      if (state.gen !== gen) return;
+      state.frontier = total;
+      state.player.append(chunk);
+      if (state.pendingSeek != null && total >= state.pendingSeek) {
+        const target = state.pendingSeek / SAMPLE_RATE;
+        const wasPlaying = state.pendingSeekPlaying;
+        state.pendingSeek = null;
+        state.pendingSeekPlaying = false;
+        setStatus('ready');
+        if (wasPlaying) { state.player.play(target); startRaf(); updateTransport(); }
+        else { state.player.seek(target); refreshPausedDisplay(target); }
+      }
+      if (total >= leadFrames) leadResolve();
+    };
+    const promise = startTrackRender(t, {
+      loop: wantLoop, streaming: wantLoop, gate: wantLoop ? makeGate(signal) : null,
+      signal,
+      onFrontier,
+      onLiveEvents: (evs) => { if (state.gen === gen) { events.push(...evs); ensureLive(); viz.appendEvents ? viz.appendEvents(evs) : viz.setSong(ensureLive()); } },
+      onSnapshot: (s) => { if (state.gen === gen) { snapshots.push(s); ensureLive(); } },
+      onProgress: (p) => {
+        if (state.gen !== gen) return;
+        setRowStatus(trackId, p.phase === 'tail' ? 'tail…' : fmtTime(p.seconds));
+        setStatus(p.phase === 'tail' ? 'release tail…' : 'rendering ' + fmtTime(p.seconds));
+      },
+      onYield: () => new Promise(r => setTimeout(r, 0)),
+    });
+    state._render = { key, gen, signal, promise };
+    state.frontier = 0;
+
+    // wait for the first lead (or completion)
+    const done = promise.then(rendered => {
+      if (state._render && state._render.promise === promise) state._render = null;
+      if (state.gen !== gen) return rendered;
+      state.player.setComplete();
+      if (!wantLoop) {
+        cachePut(key, rendered);
+        t.duration = rendered.duration;
+        setRowStatus(trackId, fmtTime(rendered.duration));
+      } else {
+        t.duration = null; // unbounded
+        setRowStatus(trackId, '∞');
+      }
+      if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
+      renderPlaylist();
+      return rendered;
+    }, e => {
+      if (state._render && state._render.promise === promise) state._render = null;
+      if (e && e.message === 'render cancelled') {
+        if (state.renderingGen === gen) { state.rendering = false; }
+        return null;
+      }
+      throw e;
+    });
+    await Promise.race([leadPromise, done.catch(() => {})]);
+    if (state.gen !== gen) return;
+    if (state.player.totalFrames > 0 && !state.player.playing) {
+      const target = (sec || 0) * SAMPLE_RATE;
+      if (target > state.player.totalFrames) {
+        state.pendingSeek = Math.round(target);
+        state.pendingSeekPlaying = true;
+        setStatus('buffering…');
+        updateTransport();
+      } else {
+        state.player.play(sec || 0);
+      }
+    }
+    state.pendingRestore = null;
+    applyAfterPlay(null, sec);
     startRaf();
+    done.catch(e => {
+      if (e && e.message === 'render cancelled') return;
+      console.error(e);
+      toast('Playback failed: ' + (e && e.message ? e.message : e), 'bad');
+      if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
+    });
   } catch (e) {
-    if (e && e.message === 'render cancelled') return;   // superseded — silent
+    if (e && e.message === 'render cancelled') return;
     console.error(e);
     toast('Playback failed: ' + (e && e.message ? e.message : e), 'bad');
     if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
   }
+}
+
+function applyAfterPlay(rendered, sec) {
+  $('#seek').disabled = false;
+  const t = currentTrack();
+  const dur = rendered ? rendered.duration : (t && t.duration) || state.player.duration;
+  $('#timeTotal').textContent = state.player.complete ? fmtTime(dur) : '∞';
+  $('#seek').max = 1000;
+  setStatus('ready');
+  updateTransport();
+  renderPlaylist();
+  startRaf();
+}
+
+function refreshPausedDisplay(pos) {
+  $('#timeNow').textContent = fmtTime(pos);
+  $('#seek').value = Math.round(Math.min(1, pos / Math.max(0.001, state.player.duration)) * 1000);
+  viz.render(pos);
 }
 
 function stopSourcesOnly() {
@@ -441,52 +538,67 @@ function stopPlayback() {
   state.gen++;
   cancelInFlightRender();
   if (state.player) state.player.stop();
-  state.rendering = false;   // a stopped session unsticks the UI immediately
+  state.rendering = false;
   state.pendingRestore = null;
+  state.pendingSeek = null;
   setStatus('ready');
   cancelRaf();
   updateTransport();
   renderPlaylist();
 }
 
+// ---------------------------------------------------------------- next/prev
+function nextIndexAhead() {
+  const pl = currentPlaylist();
+  if (!pl) return false;
+  const i = pl.items.indexOf(state.currentId);
+  return i >= 0 && i < pl.items.length - 1;
+}
 function pickNextIndex() {
-  const n = state.playlist.length;
-  if (n <= 1) return state.current;
+  const items = currentPlaylist()?.items || [];
+  const n = items.length;
+  const cur = items.indexOf(state.currentId);
+  if (n <= 1) return cur >= 0 ? cur : -1;
   if (state.shuffle) {
     let i;
-    do { i = Math.floor(Math.random() * n); } while (i === state.current);
+    do { i = Math.floor(Math.random() * n); } while (i === cur);
     return i;
   }
-  return (state.current + 1) % n;
+  return (cur + 1) % n;
 }
-
 function next(auto = false) {
-  if (!state.playlist.length) return;
-  if (!auto && state.repeat === 'one') { /* manual next always advances */ }
+  const items = currentPlaylist()?.items || [];
+  if (!items.length) return;
   const i = pickNextIndex();
-  select(i);
+  if (i < 0) return;
+  select(items[i]);
   playFrom(0);
 }
-
 function prev() {
-  if (!state.playlist.length) return;
+  const items = currentPlaylist()?.items || [];
+  if (!items.length) return;
   if (state.player && state.player.positionSeconds > 3) {
-    state.player.seek(0);   // standard player behavior: prev restarts if deep in the track
+    state.player.seek(0);
     return;
   }
-  const n = state.playlist.length;
-  select((state.current - 1 + n) % n);
+  const n = items.length;
+  const cur = items.indexOf(state.currentId);
+  select(items[(cur - 1 + n) % n]);
   playFrom(0);
 }
 
-function select(i) {
-  if (i < 0 || i >= state.playlist.length) return;
-  if (i !== state.current) stopSourcesOnly();
-  state.current = i;
-  const t = state.playlist[i];
-  state.currentSet = detectSongSet(t.name);
+function select(id) {
+  const t = state.lib.files.get(id);
+  if (!t) return;
+  if (id !== state.currentId) {
+    stopSourcesOnly();
+    state.currentId = id;
+    state.pendingSeek = null;
+  }
+  state.currentSet = detectSongSet(t.stem);
+  if (state.lib) state.lib.setMeta('currentTrackId', id);
   $('#trackTitle').textContent = t.name;
-  $('#trackMeta').textContent = `${t.info.tracks} tracks · tickdiv ${t.info.tickdiv} · ${(t.vab.length / 1024).toFixed(0)} KB VAB`;
+  $('#trackMeta').textContent = t.kind === 'ambient' ? 'ambient' : '';
   buildLayerPanel();
   renderPlaylist();
   updateTransport();
@@ -497,17 +609,17 @@ function updateTransport() {
   const playing = state.player && state.player.playing;
   const btn = $('#btnPlay');
   btn.textContent = state.rendering ? '…' : (playing ? '❚❚' : '▶');
-  btn.disabled = state.current < 0 || state.rendering;
-  $('#btnNext').disabled = $('#btnPrev').disabled = state.playlist.length === 0 || state.rendering;
+  btn.disabled = !state.currentId;
+  $('#btnNext').disabled = $('#btnPrev').disabled = !(currentPlaylist()?.items.length);
   const rep = { off: '↻', one: '↻¹', all: '↻∞' }[state.repeat];
   $('#btnRepeat').textContent = rep;
   $('#btnRepeat').setAttribute('aria-pressed', state.repeat !== 'off' ? 'true' : 'false');
-  $('#btnRepeat').title = `repeat: ${state.repeat}`;
   $('#btnShuffle').setAttribute('aria-pressed', state.shuffle ? 'true' : 'false');
+  $('#btnLoop').setAttribute('aria-pressed', state.loop ? 'true' : 'false');
 }
 
 function togglePlayPause() {
-  if (state.rendering) return;
+  if (state.rendering && state.player && !state.player.totalFrames) return;
   if (state.player && state.player.playing) {
     state.player.pause();
     cancelRaf();
@@ -515,7 +627,7 @@ function togglePlayPause() {
     renderPlaylist();
     return;
   }
-  if (state.player && state.player.buffer && state.player._pausePos > 0) {
+  if (state.player && state.player.totalFrames > 0) {
     state.player.play();          // resume from the paused position
     updateTransport();
     renderPlaylist();
@@ -528,14 +640,23 @@ function togglePlayPause() {
 // ---------------------------------------------------------------- render loop
 function startRaf() {
   cancelAnimationFrame(state.raf);
+  let lastTrim = 0;
   const tick = () => {
-    if (!state.player || !state.player.buffer) return;
-    const pos = state.player.positionSeconds;
+    const p = state.player;
+    if (!p || !p.totalFrames) return;
+    const pos = p.positionSeconds;
     $('#timeNow').textContent = fmtTime(pos);
-    if (!state.seeking && state.player.duration > 0) {
-      $('#seek').value = Math.round(Math.min(1, pos / state.player.duration) * 1000);
+    if (!state.seeking && p.duration > 0) {
+      const floor = p.seekFloorSeconds;
+      $('#seek').value = Math.round(Math.min(1, Math.max(0, (pos - floor) / Math.max(0.001, p.duration - floor))) * 1000);
+      $('#timeTotal').textContent = p.complete ? fmtTime(p.duration) : '∞';
     }
     viz.render(pos);
+    // trim viz data behind the retention window for streaming tracks
+    if (!p.complete && pos - lastTrim > 30) {
+      lastTrim = pos;
+      if (viz.trimBefore) viz.trimBefore(Math.max(0, pos - 120));
+    }
     state.raf = requestAnimationFrame(tick);
   };
   state.raf = requestAnimationFrame(tick);
@@ -545,11 +666,14 @@ function startRaf() {
 function buildLayerPanel() {
   const el = $('#layerPanel');
   el.innerHTML = '';
+  const t = currentTrack();
   const set = state.currentSet;
-  if (!set || !state.playlist[state.current]) {
-    el.innerHTML = '<div class="empty">no layer map (unknown song) — channels play as authored</div>';
+  if (!t || t.kind === 'ambient' || !set) {
+    el.innerHTML = '';
+    $('#layersWrap').style.display = t && t.kind === 'kdt' && set ? '' : 'none';
     return;
   }
+  $('#layersWrap').style.display = '';
   const row = SONG_LAYER_CHANNELS[set];
   const byLayer = new Map();
   for (let ch = 0; ch < 16; ch++) {
@@ -563,7 +687,7 @@ function buildLayerPanel() {
   bdiv.className = 'layerrow base';
   bdiv.innerHTML = hasLayers
     ? `<span class="laychk">Base</span><span class="laych">${base.map(c => 'ch' + c).join(' ')}</span>`
-    : `<span class="laychk">None</span><span class="laych">this song plays every channel at its authored volume</span>`;
+    : `<span class="laychk">—</span>`;
   el.appendChild(bdiv);
   for (let v = 1; v <= 7; v++) {
     const chs = byLayer.get(v);
@@ -587,56 +711,78 @@ function buildLayerPanel() {
   });
 }
 
-/** Layer/authored/mode changes re-render (deterministic replay) and restore
- *  the same position — playing resumes, paused stays paused at that position.
- *  The position/playing intent is held in state.pendingRestore across an
- *  in-flight re-render: while the render runs the player is stopped, so a
- *  SECOND settings change during the render must not read pos=0/paused from
- *  the stopped player (audit round 2, MAJOR). Cleared once applied. */
+/** Layer/authored/mode/loop changes re-render and restore the position. */
 function rerenderIfLoaded() {
-  if (!state.player || !state.player.buffer) return;
-  const t = state.playlist[state.current];
+  if (!state.player || !state.player.totalFrames) return;
+  const t = currentTrack();
   if (!t) return;
   const prior = state.pendingRestore;
-  const pos = prior
-    ? prior.pos
-    : Math.max(0, Math.min(state.player.positionSeconds, t.duration || state.player.duration));
+  const pos = prior ? prior.pos : state.player.positionSeconds;
   const wasPlaying = prior ? prior.playing : state.player.playing;
   state.pendingRestore = { pos, playing: wasPlaying };
-  state.cache = null;              // force a fresh render with the new settings
   if (wasPlaying) {
     playFrom(pos);
   } else {
-    // paused: re-render in the background; re-load at the paused position
-    // (togglePlayPause is blocked while rendering, so no resume mid-render)
     playFromPaused(pos);
   }
 }
 
 async function playFromPaused(pos) {
-  if (state.current < 0) return;
+  const t = currentTrack();
+  if (!t) return;
   ensureAudio();
   const gen = ++state.gen;
   cancelInFlightRender();
   try {
-    const rendered = await ensureRendered();
+    await hydrateTrack(t);
     if (state.gen !== gen) return;
-    if (vizSong !== rendered) {
-      viz.setSong(rendered);
-      vizSong = rendered;
+    const key = renderKey();
+    const cached = state.loop ? null : cacheGet(key);
+    if (cached) {
+      if (vizSong !== cached) { viz.setSong(cached); vizSong = cached; }
+      state.player.load(cached);
+      state.player.seek(pos);
+      state.pendingRestore = null;
+      updateAfterPausedLoad(cached);
+      return;
     }
-    state.player.load(rendered);
-    state.player.setVolume(state.volume);
-    state.player.seek(pos);         // stores the paused position; no playback
-    state.pendingRestore = null;    // the intent has been applied
-    $('#seek').disabled = false;
-    $('#seek').value = Math.round(Math.min(1, pos / rendered.duration) * 1000);
-    $('#timeNow').textContent = fmtTime(pos);
-    $('#timeTotal').textContent = fmtTime(rendered.duration);
-    setStatus('ready');
-    updateTransport();
+    const signal = { cancelled: false };
+    setStatus('rendering…');
+    state.rendering = true;
+    state.renderingGen = gen;
+    const events = [];
+    const snapshots = [];
+    const liveObj = { pcm: null, sampleRate: SAMPLE_RATE, duration: 0, loop: null, events, snapshots, kind: t.kind, engine: state.mode };
+    viz.setSong(liveObj);
+    vizSong = liveObj;
+    const promise = startTrackRender(t, {
+      loop: state.loop, streaming: state.loop, gate: state.loop ? makeGate(signal) : null, signal,
+      onFrontier: (chunk, total) => {
+        if (state.gen !== gen) return;
+        state.frontier = total;
+        state.player.append(chunk);
+        if (state.pendingRestore && total >= Math.round(state.pendingRestore.pos * SAMPLE_RATE)) {
+          const pp = state.pendingRestore.pos;
+          state.pendingRestore = null;
+          state.player.seek(pp);
+          updateAfterPausedLoad(null);
+          setRowStatus(t.id, state.loop ? '∞' : fmtTime(total / SAMPLE_RATE));
+        }
+      },
+      onLiveEvents: (evs) => { if (state.gen === gen) events.push(...evs); },
+      onSnapshot: (s) => { if (state.gen === gen) snapshots.push(s); },
+      onProgress: (p) => { if (state.gen === gen) setStatus(p.phase === 'tail' ? 'release tail…' : 'rendering ' + fmtTime(p.seconds)); },
+      onYield: () => new Promise(r => setTimeout(r, 0)),
+    });
+    state._render = { key, gen, signal, promise };
+    const rendered = await promise;
+    if (state.gen !== gen) return;
+    state.player.setComplete();
+    if (!state.loop) { cachePut(key, rendered); t.duration = rendered.duration; }
+    updateAfterPausedLoad(null);
+    if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
+    setRowStatus(t.id, state.loop ? '∞' : fmtTime(t.duration || 0));
     renderPlaylist();
-    viz.render(pos);
   } catch (e) {
     if (e && e.message === 'render cancelled') return;
     console.error(e);
@@ -644,38 +790,65 @@ async function playFromPaused(pos) {
     if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
   }
 }
+function updateAfterPausedLoad(rendered) {
+  $('#seek').disabled = false;
+  $('#seek').max = 1000;
+  setStatus('ready');
+  updateTransport();
+  renderPlaylist();
+  viz.render(state.player.positionSeconds);
+}
 
 // ---------------------------------------------------------------- exports
 async function doExport() {
-  if (state.current < 0) { toast('Load a track first', 'bad'); return; }
-  const t = state.playlist[state.current];
+  const t = currentTrack();
+  if (!t) { toast('Load a track first', 'bad'); return; }
   const fmt = $('#expFormat').value;
   const quality = $('#expQuality').value;
   const scope = $('#expScope').value;
   const lc = currentLayerConfig();
   try {
+    await hydrateTrack(t);
     setStatus('exporting…');
     await new Promise(r => setTimeout(r, 30));
     if (fmt === 'mid') {
-      const bytes = exportMidi(t.kdt, { tempoMode: $('#expTempoMode').value, layerConfig: lc });
+      if (t.kind !== 'kdt') { setStatus('MIDI export needs a KDT track'); return; }
+      const bytes = exportMidi(t._bytes.kdt, { tempoMode: $('#expTempoMode').value, layerConfig: lc });
       download(bytes, `${t.name}.mid`, 'audio/midi');
-      setStatus(`exported ${t.name}.mid (${(bytes.length / 1024).toFixed(1)} KB)`);
+      setStatus(`exported ${t.name}.mid`);
       return;
     }
     if (fmt === 'sf2') {
-      const bytes = exportSf2(t.vab, { name: t.name });
+      const bytes = exportSf2(t._bytes.vab, { name: t.name });
       download(bytes, `${t.name}.sf2`, 'audio/soundfont');
-      setStatus(`exported ${t.name}.sf2 (${(bytes.length / 1024).toFixed(0)} KB)`);
+      setStatus(`exported ${t.name}.sf2`);
       return;
     }
-    // audio formats: reuse/produce the full-track render, then slice
+    // audio formats: the FINITE (loop-off) full-track render
     const trackId = t.id;
-    const gen = state.gen;
-    const rendered = await ensureRendered('export: ');
-    if (state.gen !== gen && state.rendering) return;  // superseded mid-export
-    // the 30 ms yield lets the user switch tracks — never export the current
-    // render under the CAPTURED track's name (audit round 2, MINOR)
-    const nowT = state.playlist[state.current];
+    const key = exportKeyFor(t.id);
+    let rendered = cacheGet(key);
+    if (!rendered) {
+      if (state._exportRender && state._exportRender.key === key && !state._exportRender.signal.cancelled) {
+        rendered = await state._exportRender.promise;
+      } else {
+        if (state._exportRender) state._exportRender.signal.cancelled = true;
+        const signal = { cancelled: false };
+        const wantLoop = false;    // exports always use the finite render
+        const promise = startTrackRender(t, {
+          loop: wantLoop, streaming: false, gate: null, signal,
+          onYield: () => new Promise(r => setTimeout(r, 0)),
+        });
+        state._exportRender = { key, signal, promise };
+        setStatus('rendering (full)…');
+        rendered = await promise;
+        if (state._exportRender && state._exportRender.promise === promise) state._exportRender = null;
+      }
+      cachePut(key, rendered);
+      t.duration = rendered.duration;
+      renderPlaylist();
+    }
+    const nowT = currentTrack();
     if (!nowT || nowT.id !== trackId) { setStatus('export cancelled — track changed'); return; }
     let pcmF = rendered.pcm;
     let secs = rendered.duration;
@@ -695,13 +868,22 @@ async function doExport() {
       bytes = encodeMp3(pcm, 44100, 2, { bitrate: parseInt(quality) }); ext = 'mp3'; mime = 'audio/mpeg';
     }
     download(bytes, `${t.name}.${ext}`, mime);
-    setStatus(`exported ${t.name}.${ext} (${(bytes.length / 1024).toFixed(0)} KB, ${fmtTime(secs)}, ${state.mode})`);
+    setStatus(`exported ${t.name}.${ext} (${fmtTime(secs)})`);
   } catch (e) {
     if (e && e.message === 'render cancelled') { setStatus('export cancelled'); return; }
     console.error(e);
     toast('Export failed: ' + e.message, 'bad');
     setStatus('export failed');
   }
+}
+
+function download(bytes, name, mime = 'application/octet-stream') {
+  const blob = new Blob([bytes], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 function updateQualityOptions() {
@@ -724,28 +906,39 @@ function updateQualityOptions() {
 }
 
 // ---------------------------------------------------------------- init
-window.addEventListener('DOMContentLoaded', () => {
+async function init() {
   viz = new Visualizer($('#vizRoll'), $('#vizVoices'), $('#vizSpec'));
-  window.__viz = viz;
   window.addEventListener('resize', () => { viz.resize(); viz.render(state.player ? state.player.positionSeconds : 0); });
+
+  state.lib = await new Library().open();
+  state.mode = state.lib.getMeta('mode', 'hw');
+  state.loop = state.lib.getMeta('loop', false);
+  state.volume = state.lib.getMeta('volume', 0.9);
+  state.shuffle = state.lib.getMeta('shuffle', false);
+  state.repeat = state.lib.getMeta('repeat', 'off');
+  state.layerMask = state.lib.getMeta('layerMask', 0x7F);
+  state.authored = state.lib.getMeta('authored', false);
+  $('#volMaster').value = Math.round(state.volume * 100);
+  $('#chkAuthored').checked = state.authored;
+  $$('#modeHw, #modeModern').forEach(b => {
+    const m = b.id === 'modeHw' ? 'hw' : 'modern';
+    b.classList.toggle('active', state.mode === m);
+    b.setAttribute('aria-pressed', state.mode === m ? 'true' : 'false');
+  });
+  updateTransport();
 
   const dz = $('#dropzone');
   ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('over'); }));
   ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('over'); }));
-  // NOTE: no drop handler here — the single window-level handler below is the
-  // ONLY add path (the dropzone click still opens the browser).
   dz.addEventListener('click', () => $('#fileInput').click());
   dz.addEventListener('keydown', e => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      e.stopPropagation();   // keep the global Space handler out of it
+      e.stopPropagation();
       $('#fileInput').click();
     }
   });
   $('#fileInput').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
-
-  // whole-window drop: the single drop path for files (playlist reordering uses
-  // its own row-level handlers with stopPropagation).
   window.addEventListener('dragover', e => e.preventDefault());
   window.addEventListener('drop', e => {
     e.preventDefault();
@@ -755,38 +948,86 @@ window.addEventListener('DOMContentLoaded', () => {
   $('#btnPlay').addEventListener('click', togglePlayPause);
   $('#btnPrev').addEventListener('click', prev);
   $('#btnNext').addEventListener('click', () => next(false));
-
   $('#btnShuffle').addEventListener('click', () => {
     state.shuffle = !state.shuffle;
+    state.lib.setMeta('shuffle', state.shuffle);
     updateTransport();
   });
   $('#btnRepeat').addEventListener('click', () => {
     state.repeat = state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off';
+    state.lib.setMeta('repeat', state.repeat);
     updateTransport();
   });
+  $('#btnLoop').addEventListener('click', () => {
+    state.loop = !state.loop;
+    state.lib.setMeta('loop', state.loop);
+    updateTransport();
+    if (state.player && state.player.totalFrames) rerenderIfLoaded();
+  });
 
+  // seek slider
   $('#seek').addEventListener('pointerdown', (e) => {
-    // only PRIMARY pointers start a scrub (a swallowed right-button pointerup
-    // must not freeze the knob — audit round 4, agent I finding 2)
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     state.seeking = true;
   });
-  $('#seek').addEventListener('pointerup', () => { state.seeking = false; });
-  $('#seek').addEventListener('pointercancel', () => { state.seeking = false; });
-  $('#seek').addEventListener('lostpointercapture', () => { state.seeking = false; });
-  $('#seek').addEventListener('contextmenu', () => { state.seeking = false; });
+  ['pointerup', 'pointercancel', 'lostpointercapture', 'contextmenu'].forEach(ev =>
+    $('#seek').addEventListener(ev, () => { state.seeking = false; }));
   let seekTimer = 0;
   $('#seek').addEventListener('input', (e) => {
-    if (!state.player || !state.player.buffer || state.player.duration <= 0) return;
-    const target = (parseInt(e.target.value, 10) / 1000) * state.player.duration;
+    if (!state.player || !state.player.totalFrames) return;
+    const p = state.player;
+    const floor = p.seekFloorSeconds;
+    const target = floor + (parseInt(e.target.value, 10) / 1000) * Math.max(0.001, p.duration - floor);
     clearTimeout(seekTimer);
     seekTimer = setTimeout(() => {
-      state.player.seek(target);
-      if (!state.player.playing) {   // paused: refresh the display directly
-        $('#timeNow').textContent = fmtTime(target);
-        viz.render(target);
+      const ok = p.seek(target);
+      if (!ok && !p.complete) {
+        state.pendingSeek = Math.round(target * SAMPLE_RATE);   // wait for the frontier
+        state.pendingSeekPlaying = p.playing;
+        setStatus('buffering…');
+      } else if (!p.playing) {
+        refreshPausedDisplay(target);
       }
     }, 120);
+  });
+
+  // playlists
+  $('#plSelect').addEventListener('change', (e) => {
+    const id = e.target.value;
+    if (state.lib.playlists.some(p => p.id === id)) {
+      state.lib.setMeta('currentPlaylistId', id);
+      state.lib.persistMeta();
+      if (state.player) state.player.stop();
+      state.gen++;
+      cancelInFlightRender();
+      state.currentId = null;
+      const items = currentPlaylist().items;
+      if (items.length) select(items[0]); else clearNowPlaying();
+      renderPlaylistBar();
+      renderPlaylist();
+    }
+  });
+  $('#plAdd').addEventListener('click', async () => {
+    await state.lib.createPlaylist(`Playlist ${state.lib.playlists.length + 1}`);
+    renderPlaylistBar();
+  });
+  $('#plRename').addEventListener('click', () => {
+    const cur = currentPlaylist();
+    if (!cur) return;
+    const name = prompt('Playlist name', cur.name);
+    if (name && name.trim()) {
+      state.lib.renamePlaylist(cur.id, name.trim()).then(() => renderPlaylistBar());
+    }
+  });
+  $('#plDel').addEventListener('click', async () => {
+    const cur = currentPlaylist();
+    if (!cur || state.lib.playlists.length <= 1) return;
+    await state.lib.deletePlaylist(cur.id);
+    state.currentId = null;
+    const items = currentPlaylist().items;
+    if (items.length) select(items[0]); else clearNowPlaying();
+    renderPlaylistBar();
+    renderPlaylist();
   });
 
   $$('#modeHw, #modeModern').forEach(b => b.addEventListener('click', () => {
@@ -799,19 +1040,22 @@ window.addEventListener('DOMContentLoaded', () => {
     b.classList.add('active');
     b.setAttribute('aria-pressed', 'true');
     state.mode = m;
-    if (state.player && state.player.buffer) rerenderIfLoaded();
+    state.lib.setMeta('mode', m);
+    if (state.player && state.player.totalFrames) rerenderIfLoaded();
     else updateTransport();
   }));
 
   $('#volMaster').addEventListener('input', e => {
     state.volume = parseInt(e.target.value, 10) / 100;
+    state.lib.setMeta('volume', state.volume);
     if (state.player) state.player.setVolume(state.volume);
   });
 
   $('#chkAuthored').addEventListener('change', e => {
     state.authored = e.target.checked;
+    state.lib.setMeta('authored', state.authored);
     buildLayerPanel();
-    if (state.player && state.player.buffer) rerenderIfLoaded();
+    if (state.player && state.player.totalFrames) rerenderIfLoaded();
   });
 
   $('#expFormat').addEventListener('change', updateQualityOptions);
@@ -819,24 +1063,61 @@ window.addEventListener('DOMContentLoaded', () => {
   updateQualityOptions();
   $('#btnExport').addEventListener('click', doExport);
 
+  // viz zoom controls (pure view transforms — never touch playback)
+  $('#zoomIn').addEventListener('click', () => viz.zoomBy(1 / 1.6));
+  $('#zoomOut').addEventListener('click', () => viz.zoomBy(1.6));
+  $('#zoomFit').addEventListener('click', () => viz.zoomFit());
+  const roll = $('#vizRoll');
+  roll.addEventListener('wheel', (e) => {
+    if (!e.deltaY) return;
+    e.preventDefault();
+    viz.zoomBy(e.deltaY > 0 ? 1.25 : 1 / 1.25);
+  }, { passive: false });
+  let panPtr = null;
+  roll.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    panPtr = { x: e.clientX, t0: viz.zoomT0 };
+    try { roll.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+  roll.addEventListener('pointermove', (e) => {
+    if (!panPtr) return;
+    const w = viz._window();
+    const secPerPx = w.span / Math.max(1, roll.clientWidth);
+    viz.panBy(-(e.clientX - panPtr.x) * secPerPx);
+  });
+  ['pointerup', 'pointercancel'].forEach(ev => roll.addEventListener(ev, () => { panPtr = null; }));
+
   document.addEventListener('keydown', e => {
-    // let focused native controls handle their own keys (buttons activate on
-    // Space, the dropzone handles its own Enter/Space) — only bare-document
-    // keys drive the player here.
     const tag = e.target && e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
     if (e.target && e.target.closest && e.target.closest('#dropzone')) return;
     if (e.code === 'Space') { e.preventDefault(); togglePlayPause(); }
-    if (e.code === 'ArrowRight' && !e.shiftKey && state.player && state.player.buffer)
-      state.player.seek(Math.min(state.player.duration, state.player.positionSeconds + 5));
-    if (e.code === 'ArrowLeft' && !e.shiftKey && state.player && state.player.buffer)
-      state.player.seek(Math.max(0, state.player.positionSeconds - 5));
+    if (e.code === 'ArrowRight' && !e.shiftKey && state.player && state.player.totalFrames) {
+      const t = state.player.positionSeconds + 5;
+      const ok = state.player.seek(t);
+      if (!ok && !state.player.complete) {
+        state.pendingSeek = Math.round(t * SAMPLE_RATE);
+        state.pendingSeekPlaying = state.player.playing;
+        setStatus('buffering…');
+      }
+    }
+    if (e.code === 'ArrowLeft' && !e.shiftKey && state.player && state.player.totalFrames)
+      state.player.seek(Math.max(state.player.seekFloorSeconds, state.player.positionSeconds - 5));
     if (e.code === 'ArrowRight' && e.shiftKey) next(false);
     if (e.code === 'ArrowLeft' && e.shiftKey) prev();
   });
 
+  renderPlaylistBar();
   renderPlaylist();
+  const items = currentPlaylist()?.items || [];
+  const lastId = state.lib.getMeta('currentTrackId', null);
+  if (items.includes(lastId)) select(lastId);
+  else if (items.length) select(items[0]);
+  if (!items.length) clearNowPlaying();
   updateTransport();
-  viz.render(0);   // paint the empty-state hints before the first play
-  setStatus('ready — drop KDT + VAB files');
-});
+  viz.render(0);
+  setStatus('ready');
+  window.__state = state;
+}
+
+window.addEventListener('DOMContentLoaded', () => { init(); });

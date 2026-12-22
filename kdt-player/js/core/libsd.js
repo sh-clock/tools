@@ -2267,4 +2267,181 @@ export class Libsd {
     this.smf_midi[chan].pbend_7 = u8(c2 & 0x7F);
     this.set_midi_info(1 /*SD_MIDI_BEND*/, chan, c2);
   }
+
+  // =====================================================================
+  // SFX path (smf_snd.c) — used by the game for non-sequenced sounds
+  // (room/cutscene ambience, radio static, ...). VERBATIM ports of
+  // SdVoKeyOn (0x800A0AA0), SdUtKeyOnV (0x800A0F80), SdVoKeyOff
+  // (0x800A0CFC). Note SdUtKeyOnV's quirk faithfully kept: the
+  // post-key-on wait polls SpuGetKeyStatus(spu_ch_tbl[vo] == 1) — i.e.
+  // voice 0's status when vo != 0 — exactly like the retail driver.
+  // =====================================================================
+  SdVoKeyOn(vab_pro, pitch, voll, volr) {
+    vab_pro |= 0; pitch |= 0;
+    const prog = vab_pro & 0x7F;
+    const vabid = vab_pro >> 8;
+    const note = pitch >> 8;
+    const sd_vh = this.vab_h[vabid].vh_addr_4;
+    this.sd_int_flag = true;
+    let c = 0;
+    for (let pc = 0; pc < prog; pc++) {
+      if (sd_vh.vab_prog[pc].tones !== 0) c++;
+    }
+    const sd_vab_prog = sd_vh.vab_prog[prog];
+    let vc = 0;
+    for (let tone = 0; tone < sd_vab_prog.tones; tone++) {
+      const sd_vag_atr = sd_vh.vag_atr[(c * 16) + tone];
+      if (sd_vag_atr.vag === 0 || sd_vag_atr.min > note || sd_vag_atr.max < note) continue;
+      // find a free voice: keyed-off first, then a free port
+      vc = 0;
+      while (this._SpuGetKeyStatus(this.spu_ch_tbl[vc]) !== KEYSTATUS.SPU_OFF) {
+        if (++vc > (this.sd_reserved_voice - 1)) { vc = -1; break; }
+      }
+      if (vc === -1) {
+        vc = 0;
+        while (this.smf_port[vc].stat_16 !== 0) {
+          if (++vc > (this.sd_reserved_voice - 1)) { vc = -1; break; }
+        }
+      }
+      if (vc !== -1) {
+        vc = this.SdUtKeyOnV(vc, vabid, prog, tone, note, pitch & 0xFF, voll, volr);
+      }
+    }
+    this.sd_int_flag = false;
+    return vc;
+  }
+
+  SdUtKeyOnV(voice, vabid, prog, tone, note, fine, voll, volr) {
+    voice |= 0; vabid |= 0; prog |= 0; tone |= 0; note |= 0; fine |= 0;
+    if (tone >= 0x10 || prog >= 0x80 || note >= 0x80) return -1;
+    this.sd_int_flag = true;
+    let vo = voice;
+    if ((this.sd_reserved_voice - 1) < vo) vo = -1;
+    if (vo !== -1) {
+      const sd_vh = this.vab_h[vabid].vh_addr_4;
+      const sd_vab_prog = sd_vh.vab_prog[prog];
+      const note_base = note << 8;
+      const note_value = note_base + fine;
+      const sd_vag_atr = sd_vh.vag_atr[(prog * 16) + tone];
+      if (sd_vag_atr.vag === 0) { this.sd_int_flag = false; return -1; }
+      if (note >= sd_vag_atr.min && sd_vag_atr.max >= note) {
+        this.rr_off(vo);
+        let stat;
+        do {
+          this._SpuSetKey(0, this.spu_ch_tbl[vo]);
+          stat = this._SpuGetKeyStatus(this.spu_ch_tbl[vo]);
+        } while (stat !== KEYSTATUS.SPU_OFF_ENV_ON && stat !== KEYSTATUS.SPU_OFF);
+
+        // VAG address: sum of the per-VAG size table entries before this one
+        let vag_offset = 0;
+        const addrBase = (sd_vh.vab_h.ps * 512) + 2080;
+        const dv = new DataView(sd_vh.bytes.buffer, sd_vh.bytes.byteOffset + addrBase);
+        for (let i = 0; i < sd_vag_atr.vag; i++) {
+          vag_offset += dv.getUint16(i * 2, true);
+        }
+
+        const s_attr = this.s_attr;
+        s_attr.mask = 0x7019F;
+        s_attr.volmode.left = 0;
+        s_attr.volmode.right = 0;
+        vag_offset = (vag_offset * 8);
+        s_attr.voice = this.spu_ch_tbl[vo];
+        s_attr.addr = this.vab_h[vabid].vb_start_addr_10 + vag_offset;
+
+        s_attr.adsr1 = sd_vag_atr.adsr1;
+        this.smf_port[vo].adsr1_46 = s_attr.adsr1;
+        s_attr.adsr2 = sd_vag_atr.adsr2;
+        this.smf_port[vo].adsr2_48 = s_attr.adsr2;
+        s_attr.a_mode = !(sd_vag_atr.adsr1 & 0x80) ? 1 : 5;
+        s_attr.loop_addr = s_attr.addr;
+
+        const port = this.smf_port[vo];
+        port.center_1E = sd_vag_atr.center;
+        port.shift_1F = sd_vag_atr.shift;
+        port.bend_min_1D = sd_vag_atr.pbmin;
+        port.bend_max_1C = sd_vag_atr.pbmax;
+        port.vc_0 = vo;
+        port.prog_2 = prog;
+        port.tone_4 = tone;
+        port.note_6 = note_value >> 8;
+        port.midi_ch_3 = 0x20;          // the SFX channel (key_off of the seq never sees it)
+        port.stat_16 = 1;
+        port.pvol_10 = sd_vab_prog.mvol;
+        port.ppan_12 = sd_vab_prog.mpan;
+        port.tvol_11 = sd_vag_atr.vol;
+        port.tpan_13 = sd_vag_atr.pan;
+        port.vab_id_52 = vabid;
+
+        let pan = ((this.vab_h[vabid].mpan_1B & 0xFF) + port.ppan_12 + port.tpan_13) - 0x80;
+        if (pan < 0) pan = 0;
+        if (pan > 0x7F) pan = 0x7F;
+        port.pan_14 = pan;
+
+        let master_vol_temp = this.vab_h[vabid].mvol_18 & 0xFF;
+        master_vol_temp = ((master_vol_temp * port.pvol_10) * port.tvol_11) >> 7;
+        const volume_scale = 2;
+        let r_vol, l_vol;
+        if (pan >= 0x40) {
+          r_vol = master_vol_temp;
+          l_vol = ((0x40 - (pan & 0x3F)) * (r_vol * volume_scale)) >> 7;
+        } else {
+          l_vol = master_vol_temp;
+          r_vol = pan;
+          r_vol = (r_vol * (l_vol * volume_scale)) >> 7;
+        }
+        const master_vol_byte = this.vab_h[vabid].mvol_18 & 0xFF;
+        l_vol = (l_vol * master_vol_byte) >> 7;
+        port.l_vol_C = (l_vol * voll) >> 7;
+        r_vol = (r_vol * master_vol_byte) >> 7;
+        port.r_vol_E = (r_vol * volr) >> 7;
+
+        if (this.sd_mono_st_flag) {
+          l_vol = (port.l_vol_C + port.r_vol_E) >> 1;
+          port.r_vol_E = l_vol;
+          port.l_vol_C = l_vol;
+        }
+
+        s_attr.volume.left = port.l_vol_C;
+        s_attr.volume.right = port.r_vol_E;
+        s_attr.pitch = this.Note2Pitch(note, fine, sd_vag_atr.center, sd_vag_atr.shift);
+        do {
+          this._SpuSetKeyOnWithAttr(s_attr);
+        }
+        while (this._SpuGetKeyStatus(this.spu_ch_tbl[vo] === 1 ? 1 : 0) === 0);
+
+        if (sd_vag_atr.mode & (1 << 2)) {
+          this._SpuSetReverbVoice(true, this.spu_ch_tbl[vo]);
+        } else {
+          this._SpuSetReverbVoice(false, this.spu_ch_tbl[vo]);
+        }
+      } else {
+        vo = NO_VALUE;
+      }
+    } else {
+      vo = NO_VALUE;
+    }
+    this.sd_int_flag = false;
+    return vo;
+  }
+
+  SdVoKeyOff(vab_pro, pitch) {
+    vab_pro |= 0; pitch |= 0;
+    let voices = 0;
+    this.sd_int_flag = true;
+    for (let i = 0; i < this.sd_reserved_voice; i++) {
+      if (this.smf_port[i].stat_16 !== 0 &&
+          this.smf_port[i].midi_ch_3 === 0x20 &&
+          this.smf_port[i].note_6 === (pitch >> 8) &&
+          this.smf_port[i].vab_id_52 === (vab_pro >> 8) &&
+          this.smf_port[i].prog_2 === (vab_pro & 0x7F)) {
+        voices |= this.spu_ch_tbl[i];
+        this.smf_port[i].stat_16 = 0;
+        this.smf_port[i].note_6 = 0;
+        this.adsr_set(i, this.smf_port[i]);
+        this._SpuSetKey(0, this.spu_ch_tbl[i]);
+      }
+    }
+    this._SpuSetKey(0, voices);
+    this.sd_int_flag = false;
+  }
 }

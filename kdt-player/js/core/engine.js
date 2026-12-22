@@ -43,6 +43,9 @@ export class KdtEngine {
     this._events = [];        // visualization events (each with .time seconds)
     this.onEvents = null;     // callback(list) after each tick batch
     this._looped = false;     // set at the first loop-back (full-track end)
+    this._rewinds = [];       // EVERY driver loop-back: {track, time} — the
+                              // KDT render uses them for the 2-pass loop render
+                              // (t1 = first rewind, t2 = anchor's second)
     // last CC7 value asserted per channel by the layer engine (to avoid
     // spamming the visualization event stream with identical re-assertions)
     this._lastLayerVol = new Int16Array(16).fill(-1);
@@ -116,6 +119,13 @@ export class KdtEngine {
    *  looping KDTs). Detected inside tick(); read-only. */
   get looped() { return this._looped; }
 
+  /** All driver loop-backs so far: [{track, time(seconds)}] (read-only copy). */
+  get rewinds() { return this._rewinds; }
+
+  /** Stop advancing without keying anything off (loop render cut: the audio
+   *  at the cut is the live driver state — no release is rendered). */
+  abort() { this.playing = false; }
+
   /** Advance the timeline by one sequencer tick (one RCNT2 interrupt). */
   tick() {
     const t = (this.tick_n + 1) * SYSCLK_PER_SEQ_TICK;
@@ -133,10 +143,13 @@ export class KdtEngine {
     // an already-finished track at its post-EOF loop point (T: track 0 rests
     // there) so a single-track check would MISS the loop — check all 32.
     // Nothing else in the driver decreases a track data position.
-    if (!this._looped) {
+    {
       const tracks = song0.tracks_0;
       for (let tr = 0; tr < 32; tr++) {
-        if (tracks[tr].mf_data_loc_0 < locBefore[tr]) { this._looped = true; break; }
+        if (tracks[tr].mf_data_loc_0 < locBefore[tr]) {
+          if (!this._looped) this._looped = true;
+          this._rewinds.push({ track: tr, time: this._tickTime });
+        }
       }
     }
     this._locBefore = song0.tracks_0.map(p => p.mf_data_loc_0);
@@ -240,5 +253,225 @@ export class HwEngine extends KdtEngine {
 
 /** Modern engine: same driver, modern float32 synthesis (see modernSpu.js). */
 export class ModernEngine extends KdtEngine {
+  constructor() { super(new ModernSpu()); }
+}
+
+/** Standalone-VAB engine (no KDT): replicates the game's AMBIENT sound-bank
+ *  path (sd_call.c Sd_VabLoad + the SFX key-on chain Sd_SfxPlay → SdVoKeyOn →
+ *  SdUtKeyOnV) for room/cutscene banks like MAP302.VAB. Same driver tick loop
+ *  as the BGM path (RCNT2 + midi_vsync every 12 ticks + SdAutoKeyOffCheck) —
+ *  with no sequence open, midi_smf_main is a no-op and the SPU render is pure
+ *  sustained voices, exactly like the game with an ambient bank keyed.
+ *
+ *  Key-on set (documented policy, WORKLOG session 7): every audible tone of
+ *  the bank (VagAtr.vag != 0 && VagAtr.vol != 0), one voice each, allocated
+ *  exactly like SdVoKeyOn (first keyed-off voice, else first free port), note
+ *  = the tone's min when its authored range is a single note, else its center
+ *  (the sample's root) — pitch/volume/reverb follow the verbatim SdUtKeyOnV
+ *  chain. voll = volr = Q7_MULT(127,127) = 126: the Sd_SfxPlay full-volume
+ *  path with volumeMin 0 and vol 0 (SD_Call(sfxId) → Sd_SfxPlay(task,0,0)). */
+export class AmbientEngine {
+  /** @param spuBackend SPU (hardware path) or ModernSpu (modern path) */
+  constructor(spuBackend) {
+    this.spu = spuBackend;
+    this.libspu = new Libspu(this.spu);
+    this.libsd = new Libsd(this.libspu);
+    this.playing = false;
+    this.tick_n = 0;
+    this.timer_sync = 0;
+    this._tickTime = 0;
+    this._events = [];
+    this.onEvents = null;
+    this.keyed = [];            // [{voice, prog, note}] — for keyOffAll()
+    this._keyOnEvents = [];     // vis events queued before play starts
+    this._prevAddr = new Int32Array(24);
+    this._prevAddrFill = false;
+    this.wraps = [];            // [{voice, time}] — SPU voice address wrapped
+  }
+
+  /** Game boot + ambient VAB load (Sd_VabLoad state machine equivalent).
+   *  @param depth reverb depth the game's loader applies at load
+   *  (g_Sd_ReverbDepths[task-170]); null = no depth change (init 20). */
+  load(vabBytes, depth = null) {
+    // --- SD_Init (sd_call.c:311..) + SD_InitStruct (sd_call.c:326..) ---
+    this.libsd.SdInit();
+    this.libsd.SdSetTickMode(1);
+    this.libsd.SdSetStereo();
+    this.libsd.SdSetReservedVoice(24);
+    this.libsd.SdSetAutoKeyOffMode(0);
+    this.libsd.SdUtSetReverbType(1);
+    this.libspu.SpuClearReverbWorkArea(1);
+    this.libspu.SpuSetReverb(1);
+    this.libspu.SpuSetTransferMode(0);
+    this.libsd.SdUtSetReverbDepth(20, 20);
+    this.libsd.SdSetMVol(127, 127);
+
+    // --- Sd_VabLoad: header (sticky, ambient slot 2 @ 0x27630) + body ---
+    const vabId = this.libsd.SdVabOpenHeadSticky(vabBytes, 2, 0x27630);
+    if (vabId < 0) throw new Error('SdVabOpenHeadSticky failed (not a VAB?)');
+    const vh = VabHdr.read(vabBytes, 0);
+    const vhSize = 0xA20 + vh.ps * 0x200;
+    if (this.libsd.SdVabTransBody(vabBytes.subarray(vhSize), vabId) < 0) {
+      throw new Error('SdVabTransBody failed');
+    }
+
+    // --- AudioLoadState_Reset: the loader's reverb-depth side effect ---
+    if (depth !== null && depth !== 20) this.libsd.SdUtSetReverbDepth(depth, depth);
+    this._vabId = vabId;
+    this.tick_n = 0;
+    this.timer_sync = 0;
+    this.wraps = [];
+    this._prevAddrFill = false;
+    return vabId;
+  }
+
+  /** Key on the bank's audible tones (see class doc). Returns keyed count. */
+  keyOnAudible() {
+    const libsd = this.libsd;
+    const sdVh = libsd.vab_h[this._vabId].vh_addr_4;
+    const voll = (127 * 127) >> 7;   // 126: Q7_MULT(volumeSe 127, globalVolumeSe 127)
+    let count = 0;
+    let c = 0;                       // running count of non-empty programs (SdVoKeyOn)
+    for (let prog = 0; prog < 128 && prog < sdVh.vab_h.ps; prog++) {
+      const p = sdVh.vab_prog[prog];
+      if (p.tones === 0) { continue; }
+      for (let tone = 0; tone < p.tones && tone < 16; tone++) {
+        const vag = sdVh.vag_atr[(c * 16) + tone];
+        if (vag.vag === 0 || vag.vol === 0) continue;
+        // authored note: single-note ranges key their exact game note
+        // (the SFX tables key notes inside [min,max]); multi-note ranges
+        // (min != max) key the sample root (center) instead.
+        const note = (vag.min === vag.max) ? vag.min : vag.center;
+        if (note >= 0x80) continue;
+        // SdVoKeyOn voice allocation: first keyed-off voice, else free port
+        let vc = 0;
+        while (libsd._SpuGetKeyStatus(libsd.spu_ch_tbl[vc]) !== 0) {
+          if (++vc > 23) { vc = -1; break; }
+        }
+        if (vc === -1) {
+          vc = 0;
+          while (libsd.smf_port[vc].stat_16 !== 0) {
+            if (++vc > 23) { vc = -1; break; }
+          }
+        }
+        if (vc === -1) break;                    // no voices left
+        const r = libsd.SdUtKeyOnV(vc, this._vabId, prog, tone, note, 0, voll, voll);
+        if (r !== -1) {
+          this.keyed.push({ voice: r, prog, note });
+          this._keyOnEvents.push({ t: 'on', vo: r, note, chan: 0x20, vel: 0, volL: 0, volR: 0, time: 0 });
+          count++;
+        }
+      }
+      c++;
+    }
+    return count;
+  }
+
+  /** Key everything off (the game's room-stop: SdVoKeyOff chain). */
+  keyOffAll() {
+    for (const k of this.keyed) {
+      this.libsd.SdVoKeyOff((this._vabId << 8) | k.prog, k.note << 8);
+    }
+    this.playing = false;
+  }
+
+  start() { this.playing = true; }
+  stop() { this.keyOffAll(); }
+
+  /** One RCNT2 tick: midi_smf_main is a no-op (no sequence open); the
+   *  12-tick cadence still runs midi_vsync + SdAutoKeyOffCheck — the game
+   *  executes this exact loop with ambient banks keyed. */
+  tick() {
+    const t = (this.tick_n + 1) * SYSCLK_PER_SEQ_TICK;
+    this.spu.sim_time = t;
+    this._tickTime = t / MASTER_CLOCK;
+    this.libsd.midi_smf_main();
+    if (this.timer_sync >= 11) {
+      this.libsd.midi_vsync();
+      this.libsd.SdAutoKeyOffCheck();
+      this.timer_sync = 0;
+    }
+    this.timer_sync++;
+    this.tick_n++;
+  }
+
+  nextTickTime() { return (this.tick_n + 1) * SYSCLK_PER_SEQ_TICK; }
+
+  /** Advance to an absolute sysclk time; records SPU voice address wraps
+   *  (a voice's current_address only ever decreases at its loop jump). */
+  advanceTo(endTime) {
+    while (this.nextTickTime() <= endTime && this.playing) this.tick();
+    if (this.spu.sim_time < endTime) this.spu.sim_time = endTime;
+    this.spu.advanceTo(endTime);
+    // wrap detection on the KEYED voices (any voice address decrease)
+    if (this.keyed.length) {
+      for (const k of this.keyed) {
+        const v = this.spu.voices[k.voice];
+        if (!v) continue;
+        const addr = v.current_address | 0;
+        if (this._prevAddrFill && addr < this._prevAddr[k.voice]) {
+          this.wraps.push({ voice: k.voice, time: this._tickTime });
+        }
+        this._prevAddr[k.voice] = addr;
+      }
+      this._prevAddrFill = true;
+    }
+    const ev = this._events;
+    this._events = [];
+    if (ev.length && this.onEvents) this.onEvents(ev);
+    return ev;
+  }
+
+  /** Events for the visualizer: the key-on set at t=0 (sustained voices). */
+  takeKeyOnEvents() {
+    const ev = this._keyOnEvents;
+    this._keyOnEvents = [];
+    return ev;
+  }
+
+  releaseOutput() { return this.spu.releaseOutput(); }
+  takeOutput() { return this.spu.takeOutput(); }
+
+  /** Render N seconds (harness parity with KdtEngine.renderSeconds). */
+  renderSeconds(seconds, onProgress = null) {
+    this.start();
+    this.keyOnAudible();
+    const end = Math.floor(seconds * MASTER_CLOCK);
+    let chunkEnd = 0;
+    while (chunkEnd < end) {
+      chunkEnd = Math.min(chunkEnd + Math.floor(MASTER_CLOCK / 4), end);
+      this.advanceTo(chunkEnd);
+      if (onProgress) onProgress(chunkEnd / end);
+    }
+    return this.spu.releaseOutput();
+  }
+
+  /** Voice state snapshot for the UI (same fields as KdtEngine). */
+  voiceState() {
+    const out = [];
+    for (let vo = 0; vo < 24; vo++) {
+      const p = this.libsd.smf_port[vo];
+      const v = this.spu.voices[vo];
+      out.push({
+        on: p.stat_16 !== 0,
+        note: p.note_6,
+        chan: p.midi_ch_3 & 0xF,
+        prog: p.prog_2,
+        env: v.adsr_phase !== 0 ? v.reg_adsr_volume : 0,
+        pitch: v.reg_sample_rate,
+        lvol: p.l_vol_C, rvol: p.r_vol_E,
+      });
+    }
+    return out;
+  }
+}
+
+/** Hardware-accurate standalone-VAB engine. */
+export class HwAmbientEngine extends AmbientEngine {
+  constructor() { super(new SPU()); }
+}
+
+/** Modern standalone-VAB engine. */
+export class ModernAmbientEngine extends AmbientEngine {
   constructor() { super(new ModernSpu()); }
 }

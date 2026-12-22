@@ -251,3 +251,18 @@ h1 span { color: var(--primary); }
 
 /* focus-visible (Snae app.css base layer) */
 :where(:focus-visible) { outline: 2px solid var(--on-surface); outline-offset: 2px; }
+
+/* playlist bar */
+.plbar { display:flex; gap:6px; margin-bottom:6px; align-items:center; }
+.plbar select { flex:1; min-width:0; background:#241d12; color:#d8ccb8; border:1px solid #3a2f1c; border-radius:6px; padding:4px 6px; font:inherit; }
+.plbar button { width:28px; height:26px; flex:none; }
+#plDel[disabled] { opacity:0.35; }
+
+/* zoom controls over the roll */
+.vizroll-wrap { position:relative; }
+.zoomctl { position:absolute; top:6px; right:8px; display:flex; gap:4px; }
+.zoomctl button { width:26px; height:24px; padding:0; line-height:1; }
+
+/* inline track rename */
+.renaming { background:#241d12; color:#f2e9d8; border:1px solid #3a2f1c; border-radius:4px; padding:1px 4px; font:inherit; min-width:0; width:100%; }
+.renaming-row .tmeta, .renaming-row .eq { display:none; }

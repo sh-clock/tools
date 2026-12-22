@@ -26,7 +26,10 @@ export class Visualizer {
     this.spectrum = canvasSpectrum;
     this.duration = 0;
     this.spans = [];            // {start, end, chan, note, vel}
+    this._open = new Map();     // key -> array of open notes (streaming appends)
     this.snapshots = null;
+    this.zoomSpan = 0;         // seconds shown (0 = fit/whole song)
+    this.zoomT0 = 0;           // window start (seconds)
     this._rollBitmap = null;    // offscreen static layer
     this._analyser = null;
     this._specData = null;
@@ -57,29 +60,59 @@ export class Visualizer {
   setSong({ events = [], duration = 0, snapshots = null }) {
     this.duration = Math.max(duration, 0.001);
     this.snapshots = snapshots;
-    // pair note-on/off per (chan, note), FIFO (the driver releases ALL voices
-    // matching chan+note on key-off, so a queue pairs repeated notes best)
-    const open = new Map();     // key -> array of open notes
-    const spans = [];
+    this._open = new Map();
+    this.spans = [];
+    this._ingest(events);
+    this._finishOpen(this.duration);
+    this.spans.sort((a, b) => a.start - b.start);
+    this._rollBitmap = null;
+    this.zoomFit();
+  }
+
+  _ingest(events) {
     for (const e of events) {
-      if (typeof e.time !== 'number') continue;      // defensive: old-format events
+      if (typeof e.time !== 'number') continue;
       if (e.t === 'on') {
         const key = (e.chan & 0xF) * 128 + (e.note & 0x7F);
-        if (!open.has(key)) open.set(key, []);
-        open.get(key).push({ start: e.time, chan: e.chan & 0xF, note: e.note & 0x7F, vel: (e.volL || 0) + (e.volR || 0) });
+        if (!this._open.has(key)) this._open.set(key, []);
+        this._open.get(key).push({ start: e.time, chan: e.chan & 0xF, note: e.note & 0x7F, vel: (e.volL || 0) + (e.volR || 0) });
       } else if (e.t === 'off') {
         const key = (e.chan & 0xF) * 128 + (e.note & 0x7F);
-        const q = open.get(key);
+        const q = this._open.get(key);
         if (q && q.length) {
           const n = q.shift();
-          spans.push({ start: n.start, end: e.time, chan: n.chan, note: n.note, vel: n.vel });
+          this.spans.push({ start: n.start, end: e.time, chan: n.chan, note: n.note, vel: n.vel });
         }
       }
     }
-    for (const q of open.values())
-      for (const n of q) spans.push({ start: n.start, end: this.duration, chan: n.chan, note: n.note, vel: n.vel });
-    spans.sort((a, b) => a.start - b.start);
-    this.spans = spans;
+  }
+
+  _finishOpen(end) {
+    for (const q of this._open.values())
+      for (const n of q) this.spans.push({ start: n.start, end: Math.max(end, n.start), chan: n.chan, note: n.note, vel: n.vel });
+    this._open = new Map();
+  }
+
+  /** Streaming append: more events from an in-flight render. */
+  appendEvents(events) {
+    this._ingest(events || []);
+    this.spans.sort((a, b) => a.start - b.start);
+    this._rollBitmap = null;
+  }
+
+  appendSnapshot(snap) {
+    if (!snap) return;
+    if (!this.snapshots) this.snapshots = [];
+    this.snapshots.push(snap);
+  }
+
+  /** Drop data before `sec` (retention window for streaming tracks). */
+  trimBefore(sec) {
+    if (!(sec > 0)) return;
+    this.spans = this.spans.filter(s => s.end > sec);
+    if (this.snapshots && this.snapshots.length > 4000) {
+      this.snapshots = this.snapshots.slice(-2000);
+    }
     this._rollBitmap = null;
   }
 
@@ -94,11 +127,45 @@ export class Visualizer {
     this._drawSpectrum();
   }
 
-  // ---- piano roll: whole-song overview + playhead ----
+  // ---- piano roll: zoomable window + playhead (pure view: never touches
+  //      the player; zoom cannot pause audio) ----
+  _window() {
+    const dur = Math.max(this.duration, 0.001);
+    if (!this.zoomSpan || this.zoomSpan >= dur) return { t0: 0, span: dur };
+    let t0 = Math.max(0, Math.min(this.zoomT0, dur - this.zoomSpan));
+    return { t0, span: this.zoomSpan };
+  }
+
+  zoomBy(factor) {
+    const dur = Math.max(this.duration, 0.001);
+    const cur = this.zoomSpan || dur;
+    const next = Math.max(2, Math.min(dur, cur * factor));
+    // keep the current view anchored around its center
+    const w = this._window();
+    const mid = w.t0 + w.span / 2;
+    this.zoomSpan = next;
+    this.zoomT0 = Math.max(0, mid - next / 2);
+    this._rollBitmap = null;
+  }
+
+  zoomFit() {
+    this.zoomSpan = 0;
+    this.zoomT0 = 0;
+    this._rollBitmap = null;
+  }
+
+  panBy(deltaSec) {
+    if (!this.zoomSpan || !deltaSec) return;
+    const dur = Math.max(this.duration, 0.001);
+    this.zoomT0 = Math.max(0, Math.min(Math.max(0, dur - this.zoomSpan), this.zoomT0 + deltaSec));
+    this._rollBitmap = null;
+  }
+
   _drawRoll(nowSec) {
     const c = this.roll, ctx = c.getContext('2d');
     const W = c._w, H = c._h;
-    if (!this._rollBitmap) this._buildRollBitmap();
+    const { t0, span } = this._window();
+    if (!this._rollBitmap) this._buildRollBitmap(t0, span);
 
     ctx.fillStyle = BG;
     ctx.fillRect(0, 0, W, H);
@@ -107,12 +174,12 @@ export class Visualizer {
     } else {
       ctx.fillStyle = TEXT;
       ctx.font = '11px system-ui, sans-serif';
-      ctx.fillText('no notes (play a track to populate)', 8, H / 2);
+      ctx.fillText('no notes', 8, H / 2);
     }
 
-    // playhead
+    // playhead (window-relative)
     if (this.duration > 0 && nowSec !== undefined) {
-      const x = Math.max(0, Math.min(1, nowSec / this.duration)) * W;
+      const x = Math.max(0, Math.min(1, (nowSec - t0) / span)) * W;
       ctx.strokeStyle = PLAYHEAD;
       ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
@@ -120,15 +187,22 @@ export class Visualizer {
       ctx.beginPath();
       ctx.moveTo(x - 5, 0); ctx.lineTo(x + 5, 0); ctx.lineTo(x, 7);
       ctx.closePath(); ctx.fill();
+      // auto-follow while playing: scroll when the playhead exits
+      if (this.zoomSpan && this.zoomSpan < this.duration && nowSec > t0 + span) {
+        this.zoomT0 = Math.max(0, nowSec - span * 0.1);
+        this._rollBitmap = null;
+        this._drawRoll(nowSec);
+      }
     }
   }
 
-  _buildRollBitmap() {
+  _buildRollBitmap(t0 = 0, span = 0) {
     if (!this.spans.length) return;   // keep the empty-state hint (bitmap stays null)
     const c = this.roll;
     const dpr = window.devicePixelRatio || 1;
     const W = c._w, H = c._h;
     if (W <= 0 || H <= 0) return;
+    const dur = span > 0 ? span : Math.max(this.duration, 0.001);
     const off = document.createElement('canvas');
     off.width = Math.max(64, Math.floor(W * dpr));
     off.height = Math.max(32, Math.floor(H * dpr));
@@ -153,15 +227,16 @@ export class Visualizer {
       }
     }
 
-    // time grid + labels: pick a step giving ~4-8 marks
-    const dur = this.duration;
-    let step = 5;
-    for (const s of [5, 10, 15, 30, 60, 120, 300, 600]) { step = s; if (dur / s <= 8) break; }
+    // time grid + labels: pick a step giving ~4-8 marks within the window
+    let step = 0.5;
+    for (const s of [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]) { step = s; if (dur / s <= 8) break; }
     octx.fillStyle = TEXT;
     octx.font = '10px system-ui, sans-serif';
     octx.textAlign = 'center';
-    for (let t = step; t < dur; t += step) {
-      const x = (t / dur) * W;
+    const first = Math.ceil(t0 / step) * step;
+    for (let t = first; t <= t0 + dur + 1e-9; t += step) {
+      const x = ((t - t0) / dur) * W;
+      if (x < 0 || x > W) continue;
       octx.strokeStyle = GRID;
       octx.globalAlpha = 0.6;
       octx.beginPath(); octx.moveTo(x, 0); octx.lineTo(x, H); octx.stroke();
@@ -170,15 +245,15 @@ export class Visualizer {
     }
     octx.textAlign = 'left';
 
-    // notes
+    // notes (window-relative; clipped)
     for (const s of this.spans) {
-      const x0 = (s.start / dur) * W;
-      const x1 = (s.end / dur) * W;
-      if (x1 - x0 < 0.8 && x1 < 0) continue;
+      if (s.end < t0 || s.start > t0 + dur) continue;
+      const x0 = ((s.start - t0) / dur) * W;
+      const x1 = Math.min(W + 2, ((Math.max(s.end, s.start + 0.01) - t0) / dur) * W);
       const y = H - (s.note - lo + 1) * rowH;
       octx.fillStyle = CH_COLORS[s.chan % 16];
       octx.globalAlpha = 0.55 + 0.45 * Math.min(1, (s.vel || 1) / 0x1FFF);
-      octx.fillRect(x0, y + 1, Math.max(1.5, x1 - x0), Math.max(2, rowH - 2));
+      octx.fillRect(Math.max(-2, x0), y + 1, Math.max(1.5, x1 - Math.max(-2, x0)), Math.max(2, rowH - 2));
     }
     octx.globalAlpha = 1;
 

@@ -160,8 +160,267 @@ static void write_wav(const char *path, const s16 *pcm, size_t frames)
     fclose(f);
 }
 
+/* ===================================================================== */
+/* Session 7 modes (main.c additions; the DEFAULT path below is unchanged) */
+
+#define AMBIENT_VAB_SPU_ADDR 0x27630   /* D_800A9FDC[AudioType_Ambient] */
+
+typedef struct { int voice; s32 prog; s32 note; } KeyedTone;
+
+/* common boot (SD_Init + SD_InitStruct) — identical to the default path */
+static void harness_boot(void)
+{
+    sh_spu_init(&g_spu);
+    g_spu.cnt_enable = 1;
+    g_spu.cnt_mute_n = 1;
+    SdInit();
+    SdSetTickMode(1);
+    SdSetStereo();
+    SdSetReservedVoice(24);
+    SdStart();
+    SdSetTableSize(NULL, 16, 3);
+    SdSetAutoKeyOffMode(0);
+    SdUtSetReverbType(1);
+    SpuClearReverbWorkArea(1);
+    SdUtReverbOn();
+    SpuSetTransferMode(0);
+    SdUtSetReverbDepth(20, 20);
+    SdSetMVol(127, 127);
+}
+
+/* per-tick body (sequencer + layer model), shared by the new modes */
+static void harness_tick(u32 *tick_n, s32 *timer_sync, const u8 *layer_row,
+                          u32 layer_mask, int authored_mode)
+{
+    g_spu.sim_time = (s64)((*tick_n + 1) * SYSCLK_PER_SEQ_TICK);
+    g_cur_tick = *tick_n;
+    midi_smf_main();
+    if (layer_row && !authored_mode && *tick_n >= 10) {
+        for (int ch = 0; ch < 16; ch++) {
+            u8 v = layer_row[ch];
+            if (v == 0) continue;
+            SdSetMidiVol(0, ch, (layer_mask >> (v - 1)) & 1 ? 127 : 0);
+        }
+    }
+    if (*timer_sync >= 11) {
+        midi_vsync();
+        SdAutoKeyOffCheck();
+        *timer_sync = 0;
+    }
+    (*timer_sync)++;
+    (*tick_n)++;
+}
+
+/* silence detector on the SPU output since `taken` (matches fulltrack.js) */
+static int step_is_silent(ShSpu *spu, size_t taken)
+{
+    for (size_t i = taken; i < spu->out_len; i++)
+        if (spu->out[i] > 3 || spu->out[i] < -3) return 0;
+    return 1;
+}
+
+/* ---- KDT finite mode: stop at the first loop-back + release tail.
+ *      Mirrors renderFullTrack(loop:false) step-for-step (1470-frame steps). */
+static int run_kdt_finite(int argc, char **argv)
+{
+    const char *kdt_path = argv[1], *vab_path = argv[2];
+    double seconds = atof(argv[3]);
+    const char *wav_path = argc > 4 && argv[4][0] != '-' ? argv[4] : "ref_out.wav";
+    int layer_set = -1; u32 layer_mask = 0x7F; int authored_mode = 0;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--set") == 0 && i + 1 < argc) layer_set = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) layer_mask = (u32)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--authored") == 0) authored_mode = 1;
+    }
+    if (layer_set < 0) layer_set = detect_song_set(kdt_path);
+    if (layer_set > 40) layer_set = 0;
+    const u8 *layer_row = layer_set ? g_layer_rows[layer_set] : NULL;
+
+    size_t kdt_size, vab_size;
+    u8 *kdt = read_file(kdt_path, &kdt_size);
+    u8 *vab = read_file(vab_path, &vab_size);
+
+    harness_boot();
+    VabHdr *vh = (VabHdr *)vab;
+    s32 vab_id = SdVabOpenHeadSticky(vab, 3, BGM_VAB_SPU_ADDR);
+    if (vab_id < 0) { fprintf(stderr, "SdVabOpenHeadSticky failed\n"); return 1; }
+    u32 vh_size = 0xA20 + (u32)vh->ps * 0x200;
+    if (SdVabTransBody(vab + vh_size, vab_id) < 0) { fprintf(stderr, "SdVabTransBody failed\n"); return 1; }
+    if (SdSeqOpen((s32 *)kdt, 3) < 0) { fprintf(stderr, "SdSeqOpen failed\n"); return 1; }
+    SdSeqPlay(0, 1, 0);
+    SdSeqSetVol(0, (40 * 127) >> 7, (40 * 127) >> 7);
+
+    u32 prev_loc[32];
+    for (int i = 0; i < 32; i++) prev_loc[i] = smf_song[0].tracks_0[i].mf_data_loc_0;
+    int looped = 0, stopped = 0;
+    u32 tick_n = 0; s32 timer_sync = 0;
+    size_t taken = 0;
+    s64 cap = (s64)(seconds * 33868800.0);
+    size_t silent_steps = 0, tail_steps = 0;
+    const size_t STEP_FRAMES = 1470;
+    for (;;) {
+        s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
+        if (step_end > cap) break;
+        /* run all sequencer ticks inside this step */
+        while ((s64)((tick_n + 1) * SYSCLK_PER_SEQ_TICK) <= step_end)
+            harness_tick(&tick_n, &timer_sync, layer_row, layer_mask, authored_mode);
+        g_spu.sim_time = step_end;
+        sh_spu_advance_to(&g_spu, step_end);
+        /* loop-back detection: any track data position decreased */
+        if (!looped) {
+            for (int tr = 0; tr < 32; tr++) {
+                if (smf_song[0].tracks_0[tr].mf_data_loc_0 < prev_loc[tr]) { looped = 1; break; }
+            }
+        }
+        for (int i = 0; i < 32; i++) prev_loc[i] = smf_song[0].tracks_0[i].mf_data_loc_0;
+        /* key-off at the step boundary where looped became true */
+        if (looped && !stopped) { SdSeqStop(0); stopped = 1; }
+        if (stopped) {
+            tail_steps++;
+            if (step_is_silent(&g_spu, taken)) silent_steps++; else silent_steps = 0;
+            if (silent_steps >= 15) break;
+            if (tail_steps * STEP_FRAMES >= 44100 * 10) break;
+        }
+        taken = g_spu.out_len;
+    }
+    s16 *pcm; size_t pcm_len;
+    if (g_spu.out) { pcm = g_spu.out; pcm_len = g_spu.out_len; g_spu.out = NULL; g_spu.out_len = 0; }
+    else { pcm = sh_spu_release_output(&g_spu, &pcm_len); }
+    if (pcm_len / 2 > (size_t)(seconds * 44100.0)) pcm_len = (size_t)(seconds * 44100.0) * 2;
+    write_wav(wav_path, pcm, pcm_len / 2);
+    printf("wrote %s: %zu frames (%.3f s) looped=%d\n", wav_path, pcm_len / 2, (double)(pcm_len / 2) / 44100.0, looped);
+    return 0;
+}
+
+/* ---- ambient key-on policy (mirrors AmbientEngine.keyOnAudible) */
+static int ambient_key_on(s32 vab_id, KeyedTone *keyed, int max_keyed)
+{
+    SD_VAB_H *vh = vab_h[vab_id].vh_addr_4;
+    int n = 0;
+    int c = 0;
+    const int voll = (127 * 127) >> 7;   /* Sd_SfxPlay full-volume path */
+    for (int prog = 0; prog < 128 && prog < vh->vab_h.ps; prog++) {
+        ProgAtr *p = &vh->vab_prog[prog];
+        if (p->tones == 0) continue;
+        for (int tone = 0; tone < p->tones && tone < 16; tone++) {
+            VagAtr *vag = &vh->vag_atr[(c * 16) + tone];
+            if (vag->vag == 0 || vag->vol == 0) continue;
+            int note = (vag->min == vag->max) ? vag->min : vag->center;
+            if (note >= 0x80) continue;
+            int vc = 0;
+            while (SpuGetKeyStatus(spu_ch_tbl[vc]) != SPU_OFF) {
+                if (++vc > (sd_reserved_voice - 1)) { vc = -1; break; }
+            }
+            if (vc == -1) {
+                vc = 0;
+                while (smf_port[vc].stat_16 != 0) {
+                    if (++vc > (sd_reserved_voice - 1)) { vc = -1; break; }
+                }
+            }
+            if (vc == -1) break;
+            s32 r = SdUtKeyOnV(vc, vab_id, prog, tone, note, 0, voll, voll);
+            if (r != -1 && n < max_keyed) { keyed[n].voice = r; keyed[n].prog = prog; keyed[n].note = note; n++; }
+        }
+        c++;
+    }
+    return n;
+}
+
+/* ---- ambient mode: standalone VAB, no KDT (finite room-stop or plain seconds) */
+static int run_ambient(int argc, char **argv)
+{
+    const char *vab_path = argv[1];
+    /* ambient invocation: kdt_ref --ambient <file.VAB> <seconds> [out.wav] [--depth N] [--loopon] */
+    const char *wav_path = "ref_out.wav";
+    double seconds = 30;
+    int depth = -1, loopon = 0;
+    /* positional: [1]=VAB [2]=seconds [3]=out.wav, then flags */
+    if (argc > 2 && argv[2][0] != '-') seconds = atof(argv[2]);
+    if (argc > 3 && argv[3][0] != '-') wav_path = argv[3];
+    for (int i = 2; i < argc; i++) {
+        if (argv[i][0] == '-' && strcmp(argv[i], "--depth") == 0 && i + 1 < argc) depth = atoi(argv[++i]);
+        else if (argv[i][0] == '-' && strcmp(argv[i], "--loopon") == 0) loopon = 1;
+    }
+    size_t vab_size;
+    u8 *vab = read_file(vab_path, &vab_size);
+
+    harness_boot();
+    VabHdr *vh = (VabHdr *)vab;
+    s32 vab_id = SdVabOpenHeadSticky(vab, 2, AMBIENT_VAB_SPU_ADDR);
+    if (vab_id < 0) { fprintf(stderr, "SdVabOpenHeadSticky failed\n"); return 1; }
+    u32 vh_size = 0xA20 + (u32)vh->ps * 0x200;
+    if (SdVabTransBody(vab + vh_size, vab_id) < 0) { fprintf(stderr, "SdVabTransBody failed\n"); return 1; }
+    /* the loader's reverb-depth side effect (sd_call.c:1313) */
+    if (depth > 0 && depth != 20) SdUtSetReverbDepth(depth, depth);
+
+    KeyedTone keyed[24];
+    int nkeyed = ambient_key_on(vab_id, keyed, 24);
+    printf("ambient: keyed %d voices\n", nkeyed);
+    if (nkeyed == 0) { fprintf(stderr, "no audible tones\n"); return 1; }
+
+    u16 prev_addr[24];
+    for (int i = 0; i < 24; i++) prev_addr[i] = 0;
+    int wraps[24]; for (int i = 0; i < 24; i++) wraps[i] = 0;
+    int all_once = 0, keyed_off = 0;
+    u32 tick_n = 0; s32 timer_sync = 0;
+    size_t taken = 0;
+    s64 cap = (s64)(seconds * 33868800.0);
+    size_t silent_steps = 0, tail_steps = 0;
+    const size_t STEP_FRAMES = 1470;
+    for (;;) {
+        s64 step_end = (s64)(((double)(g_spu.out_len / 2 + STEP_FRAMES)) * 768.0);
+        if (step_end > cap) break;
+        while ((s64)((tick_n + 1) * SYSCLK_PER_SEQ_TICK) <= step_end)
+            harness_tick(&tick_n, &timer_sync, NULL, 0x7F, 0);
+        g_spu.sim_time = step_end;
+        sh_spu_advance_to(&g_spu, step_end);
+        if (!loopon && !all_once) {
+            for (int k = 0; k < nkeyed; k++) {
+                u16 a = g_spu.voices[keyed[k].voice].current_address;
+                if (prev_addr[keyed[k].voice] != 0 && a < prev_addr[keyed[k].voice])
+                    wraps[keyed[k].voice]++;
+                prev_addr[keyed[k].voice] = a;
+            }
+            all_once = 1;
+            for (int k = 0; k < nkeyed; k++) if (wraps[keyed[k].voice] < 1) { all_once = 0; break; }
+            if (all_once && !keyed_off) {
+                for (int k = 0; k < nkeyed; k++)
+                    SdVoKeyOff((vab_id << 8) | keyed[k].prog, keyed[k].note << 8);
+                keyed_off = 1;
+            }
+        }
+        if (keyed_off) {
+            tail_steps++;
+            if (step_is_silent(&g_spu, taken)) silent_steps++; else silent_steps = 0;
+            if (silent_steps >= 15) break;
+            if (tail_steps * STEP_FRAMES >= 44100 * 10) break;
+        }
+        taken = g_spu.out_len;
+    }
+    s16 *pcm; size_t pcm_len;
+    if (g_spu.out) { pcm = g_spu.out; pcm_len = g_spu.out_len; g_spu.out = NULL; g_spu.out_len = 0; }
+    else { pcm = sh_spu_release_output(&g_spu, &pcm_len); }
+    if (pcm_len / 2 > (size_t)(seconds * 44100.0)) pcm_len = (size_t)(seconds * 44100.0) * 2;
+    write_wav(wav_path, pcm, pcm_len / 2);
+    printf("wrote %s: %zu frames (%.3f s)\n", wav_path, pcm_len / 2, (double)(pcm_len / 2) / 44100.0);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--ambient") == 0) {
+            /* shift --ambient out; argv[1] becomes the VAB path */
+            for (int j = i; j + 1 < argc; j++) argv[j] = argv[j + 1];
+            argc--;
+            return run_ambient(argc, argv);
+        }
+        if (strcmp(argv[i], "--finite") == 0) {
+            for (int j = i; j + 1 < argc; j++) argv[j] = argv[j + 1];
+            argc--;
+            return run_kdt_finite(argc, argv);
+        }
+    }
     if (argc < 4) {
         fprintf(stderr, "usage: %s <file.KDT> <file.VAB> <seconds> [out.wav] [out.log] [--set N] [--layers M] [--authored]\n"
                         "  --set N     channel-set row 0..40 (default: auto from KDT filename; 0 = none)\n"
