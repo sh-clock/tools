@@ -1585,3 +1585,90 @@ non-primary-button stick) — findings remain, no CRITICAL/MAJOR.
 - git status: only the 3 expected regenerated tracked shot PNGs; no
   upload-demo leak; scratch files removed.
 - VERDICT: CLEAN — no new CRITICAL/MAJOR/MINOR. Audit loop CLOSED.
+
+---
+
+## SESSION 7 PLAN (2026-12-22) — user directives
+
+User asks (this session): rename tracks; IndexedDB storage of track files (delete when
+unreferenced by playlists); multiple playlists; fix slow seek/render (10-15s per press →
+multi-key cache + start-after-~0.8s streaming, render-ahead); decomp research on looping
+for KDT+VAB AND standalone room VABs (MAP302.VAB, no KDT) — play them; loop ON must loop
+exactly as the room/cutscene does; harness validation again; live MIDI viewer zoom without
+pausing; remove verbose copy. Test files: MAP302.VAB + B2.KDT/B2.VAB (B2 has TWO related
+in-game tracks = its TWO layer variants: set 3 row {0,2,2,2,2,2,1,1,1,...}: layer1=ch6-8,
+layer2=ch1-5 — verified g_BgmTaskLoad[4]=34=B2, one bgm entry, one layer row).
+
+### Research findings (VERIFIED, evidence in session-7 research below)
+
+- KDT looping is driver-internal (SdSeqPlay's 3rd arg l_count is INERT — sd_seq_loop_mode
+  has no reader; game always passes (0,1,0)). Each track rewinds at its EOF to its
+  per-track loop point (KDT marker events set mf_loop_point_4; readtrack2 sets it at
+  1131/1154; loop count 0x7F = infinite). No game-level restart; BGM stop = fade + SdSeqStop.
+- Standalone VAB (ambient) path: load via SdVabOpenHeadSticky(vab, vabId=2 (AudioType_
+  Ambient), sbaddr=0x27630) + SdVabTransBody; reverb depth set at LOAD for tasks 170..204
+  from g_Sd_ReverbDepths[task-170] (MAP302 = task 182 → depth 60); nothing keyed by the
+  loader; playback = game code keys SFX (SD_Call(sfxId) case 5/6 → Sd_SfxPlay(task,0,0)
+  → SdVoKeyOn(vabProgIdx, note<<8, L, R) → SdUtKeyOnV: addr=vag start, loop_addr=vag
+  start, ADSR raw VagAtr.adsr1/2, pitch=Note2Pitch(note,0,center,shift), vol chain
+  vab.mvol×prog.mvol×vag.vol>>7 × pan law × (vol>>7), reverb per-voice = VagAtr.mode bit2.
+  Looping = one key-on; the VAG's internal ADPCM end/repeat flags + loop_addr make the
+  voice loop forever; stop = SpuSetKey(SPU_OFF). (map3_s02 only keys Sfx_Unk1523 one-shots
+  from MAP302.VAB — there is NO continuous keyed room tone for that map in game code.)
+
+### Design decisions (session 7)
+
+1. LOOP-ON KDT render = "2 passes": render until the SECOND rewind of the track that
+   rewound FIRST (t1 = 1st rewind time, t2 = 2nd). Buffer [0..t2]; playback loops the
+   segment [t1..t2] forever (steady state; reverb memory ≪ loop length ⇒ state(t2)==
+   state(t1)). NO release tail in loop mode. LOOP-OFF = current behavior (1st rewind +
+   keyoff tail). Non-looping (SEQ_END) songs: loop=null (button disabled).
+   Harness MUST verify pass2-segment == pass3-segment byte-exact (render 3 passes).
+2. Standalone VAB tracks: accepted when filename matches the ambient file table (from
+   g_AudioData typeIdx=2 rows + g_Sd_ReverbDepths; tasks 160..204). Load exactly as the
+   game (slot 2 @ 0x27630, depth per task). Key-on set = every audible tone (vag≠0,
+   vol≠0) via the real SdVoKeyOn/SdUtKeyOnV port, note = min if single-note range else
+   center, voll=volr=Q7_MULT(127,127)=126 (Sd_SfxPlay full-volume path). Loop-off
+   render: until every keyed voice wrapped once (SPU current_address decrease), then
+   keyOff all + tail. Loop-on render: until every voice wrapped twice-or-silent; loop
+   segment = [1st wrap time of the LAST voice to wrap, its 2nd wrap time]. Empirical
+   validation via harness goldens + analysis.
+3. Seek/render perf: renders are FINITE and ~26x realtime (measured Node: hw 25.8x,
+   modern 27.1x on B2). Playback starts once ≥0.8s is rendered (render continues in
+   background to completion); multi-key LRU render cache (key = mode|authored|layerMask|
+   loop|trackId); seek beyond render frontier waits for the frontier (fast at 26x).
+   Player = chunked BufferSource scheduling (2s chunks), loop-segment jump at buffer end.
+4. Storage: IndexedDB (files + playlists + meta); files refcounted across playlists,
+   deleted when the last reference is removed. Track rename updates the shared record;
+   layer-set detection uses the ORIGINAL filename captured at add time (rename must not
+   change the layer mapping).
+5. Viz zoom: pure view transform on the piano roll (wheel + buttons + drag pan), never
+   touches the player.
+6. Copy: remove meta noise (trackMeta "N tracks · tickdiv …"), layer-panel essays, long
+   tooltips. Keep one-word functional hints only.
+
+### Session 7 research evidence (agents + direct reads, decomp at
+/home/z/my-project/ref/silent-hill-decomp — NOTE: /home/z/work is wiped on sandbox
+recycle; keep ALL refs under /home/z/my-project/ref/)
+
+- g_BgmTaskLoad[42]/g_BgmChannelSetTask[42]: song_control.c:14-35 (direct read).
+  g_AmbienceTaskLoad[40]: song_control.c:38-44. Sd_BgmPlay equivalent: SD_Call(
+  g_BgmTaskLoad[bgmIdx]) song_control.c:119; SdSeqPlay(0,1,0) sd_call.c:724;
+  sd_seq_loop_mode inert (no reader). Reverb depths: sd_dat.c:31-37 (36 values); applied
+  ONLY on ambient VAB load (sd_call.c:1313-1321, tasks 170-204); BGM path never touches
+  reverb depth (init 20,20 sd_call.c:332).
+- Ambient load chain: sd_call.c:1292-1548 (Sd_VabLoad state machine), SPU addr table
+  D_800A9FDC[4]={0x1010,0x21490,0x27630,0x58F50} sd_dat.c:4-17. Key-on chain:
+  sd_call.c:406-475 (Sd_SfxPlay), smf_snd.c:1231-1291 (SdVoKeyOn), 1411-1527 (SdUtKeyOnV
+  — mask 0x7019F incl. LSAX; loop_addr=vag start; a_mode !(adsr1&0x80)?1:5).
+  Stop: SdVoKeyOff smf_snd.c:1297-1332 (SpuSetKey SPU_OFF).
+- g_AudioData ambient rows (tasks 160-204) and file sizes: agent-2 report (verified vs
+  sd_dat.c + audio_data listing): BASE(160,t0) COATION(161,t2) FIRST(162,t2) DRILL(163,t1)
+  FUEL(164,t1) HYPER(165,t1) PISTOL(166,t1) RIFEL(167,t1) SHOTGUN(168,t1) SAW(169,t1)
+  MEP000(170) MAP001(171) MEP100(172) MEP101(173) MEP102(174) MEP103(175) MAP105(176)
+  MAP106(177) MAP200(178) MAP201(179) MAP300(180) MAP301(181) MAP302(182) MAP303(183)
+  MAP304(184) MAP305(185) MAP306(186) MAP401(187) MAP402(188) MAP403(189) MAP405(190)
+  MAP500(191) MAP501(192) MEP502(193) MAP503(194) MAP600(195) MAP601(196) MAP602(197)
+  MAP603(198) MEP604(199) MAP700(200) MAP701(201) MAP702(202) MAP703(203) MAP001_2(204).
+  Reverb depths (sd_dat.c:31-37) indexed task-170: [20,10,40,40,60,60,60,20,20,20,40,40,
+  60,60,60,60,40,20,20,60,60,120,20,10,20,60,20,20,120,20,20,40,40,40,20,0].
