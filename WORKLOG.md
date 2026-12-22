@@ -2533,3 +2533,73 @@ introspection [C8] and delete the count_voice_cols tautology [C9]; (6) Node
 test for capKeyOff (small maxSeconds + assert a decaying non-silent tail
 after the cap) [C7/C13]; (7) stress_corpus max-amplitude assert [C11];
 (8) coverage for volume/mode-switch/rename-layers/exports [C7].
+
+### SESSION 7 RESEARCH ADDENDUM (2026-12-23, second continuation) — decomp evidence
+Context: the session-7 implementation arc already exists (commits 12901aa..2da443b).
+This addendum records the decomp research behind it. Original directives: rename tracks. 2. Store tracks in browser storage; delete once removed from playlist.
+3. Multiple playlists. 4. Kill the 10-15 s render stall (seek/any keypress) — quicker,
+   only once, cacheable, OR realtime synth OR 1-second-ahead buffering.
+5. Standalone room VAB (MAP302.VAB, no KDT) playback; loop as the room/cutscene does;
+   build a game-code harness again (MAP302.VAB + B2 KDT+VAB provided; "B2 has TWO
+   related tracks" = the KDT+VAB pair). 6. Investigate other audio paths (SFX, cutscenes)
+   — nothing missed; hardware output 100% PS1-accurate. 7. Live MIDI viewer zoomable
+   without pausing. 8. Remove annoying 'helpful descriptions'.
+
+RESEARCH RESULTS (silent-hill-decomp, all from real code):
+- Audio type system (sd_call.h e_AudioType): 0=BASE.VAB/KDT, 1=Weapon VAB,
+  2=Ambient VAB, 3=MusicKeys (BGM) VAB. SPU slots (D_800A9FDC):
+  0x1010 / 0x21490 / 0x27630 / 0x58F50 by typeIdx. g_Sd_VabBuffers[4].
+- BGM load: Sd_KdtLoad_TaskAdd(task 32-71) = SD_Call(task+173) VAB load (g_AudioData
+  [task+13]) + KDT load (g_AudioData[54+task]) → SdSeqOpen/SdSeqPlay. BGM reverb
+  depth: only SD_InitStruct ever sets it (20) — per-song depths are NOT set for BGM;
+  g_Sd_ReverbDepths[36] is read ONLY by the ambience path (task-170).
+- BGM LOOP: in-sequence loop markers (smf_mid.c loop_start_flag_52D; mf_loop_count_22
+  =0x7F=infinite) — the KDT loops itself; no external restart. (App already models
+  this; loop-back detection = engine.looped.)
+- Ambience (standalone VAB): Sd_AmbienceControl → SD_Call(g_AmbienceTaskLoad[idx])
+  → Sd_VabLoad → SdVabClose/SdVabOpenHeadSticky/SdVabTransBody into the Ambient
+  slot @0x27630 + Sd_SetReverbDepth(g_Sd_ReverbDepths[task-170]). NOTHING auto-plays:
+  room scripts key on tones via the SFX path (Sd_SfxPlay → SdVoKeyOn /
+  SdUtKeyOnV from smf_snd.c) — g_Vab_InfoTable[420] (349 entries reference
+  AudioType_Ambient) pack (type<<8|prog), note, tone=audioVabIdx. The SOUND LOOPS
+  VIA THE VAG's OWN ADPCM FLAGS (loop marker 0x04 + end 0x01|0x02) — keyed on once,
+  sustains forever. MAP302.VAB (task 182, depth 60): 5 progs, 30 real VAGs (index 0
+  is a phantom size-0 slot; real vags 1..vs), TWO looping beds: vag8 (0.375 s then
+  0.185 s cycle), vag11 (1.677 s then 1.226 s cycle); rest one-shots 0.04-0.62 s.
+- SFX: weapon VABs (DRILL/FUEL/HYPER/PISTOL/RIFEL/SHOTGUN/SAW @0x21490) + BASE.VAB
+  (@0x1010) + ambient slot; radio loops use fixed voices 22/23.
+- Voice lines: XA streaming (CdlModeSpeed|RT|SF; Sd_Xa* state machines; per-line
+  volume table, default 84) — CD-audio channel, not SPU.
+- Cutscene movies: src/screens/stream/stream.c — STR (MDEC video + XA audio at
+  SsSetSerialVol(0,80,80), CdlModeStream|Speed|RT|Size1) — CD-audio channel, not SPU.
+  → For a KDT/VAB file player there is NOTHING to synthesize on these paths.
+- B2 = the KDT+VAB pair (two related files); B2.KDT header: tickdiv 480, 10 tracks.
+
+IMPLEMENTATION PLAN (order):
+A. libsd.js: verbatim port of the SFX key-on family from smf_snd.c (SdVoKeyOn,
+   SdUtKeyOnV, SdUtKeyOn, SdVoKeyOff, SdUtKeyOffV, SdUtKeyOffVWithRROff) — the
+   ambience/SFX path does not exist in the app yet.
+B. Standalone-VAB mode: name→(typeIdx,slot,spuAddr,reverbDepth) map from
+   audio_data.USA.inc (BASE/COATION?/FIRST? weapons/ambience/music lists);
+   key on every usable tone (vag!=0) at note=tone.min via SdUtKeyOnV order
+   prog0..ps-1, tones 0..15, voll=volr=127; loop ON = beds sustain (SPU-native
+   ADPCM loops — as the room); loop OFF = key-off at duration (longest single
+   pass). Deterministic, documented.
+C. VAB-only harness (vab_ref): same vendored game code; load VAB @0x27630 (or
+   per-name slot), set reverb depth, SdUtKeyOnV per tone in the same order,
+   render N s → golden WAV; Node byte-compare vs the JS engine. MAP302 + B2.VAB
+   (BGM-slot audition) + BASE.VAB-style file.
+D. Realtime player (the stall fix): 1.0 s-lookahead streaming on the main thread
+   (granule-scheduled), live engine; all actions instant; layer/mode changes LIVE
+   (game-accurate per-frame layer updates); seek = scratch-engine fast-forward
+   (sliced, progress UI, seamless swap); exports keep the deterministic full
+   render (background). Streaming byte-identity test (chunked vs golden).
+E. Storage: IndexedDB (playlists + per-row track blobs; auto-persist; delete on
+   remove). Multiple playlists with add/rename/delete; row rename (dblclick);
+   move between playlists.
+F. Viz: zoomable piano roll (wheel/pinch, playhead-anchored window, no audio
+   interaction); events from a cheap MIDI scan (sequencer-only, no SPU) cached
+   per track; live voice meters from engine.voiceState().
+G. Description cleanup: remove verbose subtitles/tooltips.
+H. Audit loop: 3+ parallel agents, WORKLOG coordination, stress corpus, visual
+   pixel audits, E2E suite updates, consistent pushes.
