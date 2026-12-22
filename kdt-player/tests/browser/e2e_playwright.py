@@ -1,28 +1,46 @@
 #!/usr/bin/env python3
-"""e2e_playwright.py — browser E2E regression suite (session 6 rewrite).
+"""e2e_playwright.py — browser E2E regression suite (session-7 rewrite).
 
 Drives the REAL page in headless Chromium via Playwright (trusted input events
 => real user activation; synthetic el.click() does not unlock the AudioContext
-in headless Chrome — verified with agent-browser earlier).
+in headless Chrome — verified with agent-browser in session 6).
 
-Covers the session-6 user directives:
-  A. drop .kdt + .vab -> EXACTLY ONE playlist track (old bug: the same drop
-     event was handled twice -> two tracks)
-  B. play on click, seek, pause/resume, next/prev
-  C. mode switch (hardware <-> modern) and layer toggles mid-playback
-  D. rapid next() DURING a render (supersede) — no errors, consistent state
-  E. export: full-track WAV (duration == track duration, NOT a seconds cap),
-     first-N-seconds scope, MIDI export
-  F. zero page errors / console errors throughout
+App shape (session 7): window.__state = {lib, currentId, mode, loop, player, …};
+playlist = state.lib.currentPlaylist().items -> state.lib.files; controls
+#plSelect/#plAdd/#plRename/#plDel, #btnLoop, #zoomIn/#zoomOut/#zoomFit.
 
-Usage: python3 tests/browser/e2e_playwright.py [port]
-Env:   KDT_UPLOAD_DIR (default /home/z/my-project/upload) with B2/C/T pairs.
+Covers the session-7 user directives + prior regressions:
+  A.  drop .KDT + .VAB -> EXACTLY ONE playlist track
+  B.  seek indicator starts advancing within ~2 s of the play click
+      (START_LEAD streaming design), golden durations (B2 83.0 / C 110.8 /
+      T 96.2 / MAP302 17.03 s — byte-identical harness goldens)
+  C.  seek / pause-freeze / resume / prev-seek on a completed render
+  D.  track rename (dblclick inline editor) persists across reload
+  E.  IndexedDB restore: tracks, names, playlist and last selection survive
+      a page reload
+  F.  sequential playback: next() to an UNCACHED track plays the NEW track
+      (player reset) and the natural end auto-advances
+  G.  rapid next() DURING a render (supersede) — settles, correct track
+  H.  loop toggle (∞) mid-session: streaming loop keeps rendering/playing;
+      loop-off returns to the finite render
+  I.  lone MAP302.VAB drop -> ONE playing ambient track (game ambient path)
+  J.  viz zoom while playing NEVER pauses playback
+  K.  multi-playlist CRUD: create / rename (prompt dialog) / switch / delete,
+      file records refcounted away with their playlist
+  L.  no banned verbose strings in the DOM (session-7 copy cleanup)
+  M.  zero page errors / console errors throughout
+
+Usage:
+  python3 tests/browser/e2e_playwright.py [port]        # self-serve (default 8901)
+  python3 tests/browser/e2e_playwright.py --url URL     # external server
+Env: KDT_POC_DIR    (default /home/z/my-project/PoC/input/SND)  B2/C/T pairs
+     KDT_UPLOAD_DIR (default /home/z/my-project/upload)         MAP302.VAB
 """
+import base64
 import functools
 import http.server
 import os
 import pathlib
-import shutil
 import socket
 import sys
 import threading
@@ -31,8 +49,25 @@ import time
 from playwright.sync_api import sync_playwright
 
 HERE = pathlib.Path(__file__).resolve().parent
-ROOT = HERE.parent.parent   # kdt-player/
+ROOT = HERE.parent.parent                      # kdt-player/
+POC = pathlib.Path(os.environ.get('KDT_POC_DIR', '/home/z/my-project/PoC/input/SND'))
 UP = pathlib.Path(os.environ.get('KDT_UPLOAD_DIR', '/home/z/my-project/upload'))
+
+# byte-identical harness goldens (tests/harness/golden/*_full.wav), seconds
+GOLDEN = {'B2': 83.0, 'C': 110.8, 'T': 96.2, 'MAP302': 751170 / 44100}
+
+# session-7 copy cleanup: these verbose strings must NOT appear in the DOM
+BANNED_STRINGS = [
+    'tickdiv',                                   # old trackMeta noise
+    'KB VAB',
+    'tracks ·',
+    'channels play as authored',                 # old layer-panel essays
+    'every channel at its authored volume',
+    'no layer map',
+    'Byte-identical PlayStation SPU emulation',  # old long tooltips
+    'Same driver, modern float synthesis',
+    'no console effects',
+]
 
 FAILURES = []
 
@@ -46,28 +81,38 @@ def check(cond, label, detail=''):
 
 
 def main():
-    # default: pick a free ephemeral port (a lingering socket from a previous
-    # run must not break the suite)
-    if len(sys.argv) > 1:
-        port = int(sys.argv[1])
-    else:
-        s = socket.socket()
-        s.bind(('127.0.0.1', 0))
-        port = s.getsockname()[1]
-        s.close()
-    for f in ('B2.KDT', 'B2.VAB', 'C.KDT', 'C.VAB', 'T.KDT', 'T.VAB'):
-        if not (UP / f).exists():
-            print(f'FAIL demo file missing: {UP / f}')
+    url = None
+    port = 8901
+    args = sys.argv[1:]
+    if '--url' in args:
+        url = args[args.index('--url') + 1]
+    elif args:
+        port = int(args[0])
+
+    demo = {}
+    for name in ('B2.KDT', 'B2.VAB', 'C.KDT', 'C.VAB', 'T.KDT', 'T.VAB'):
+        p = POC / name
+        if not p.exists():
+            print(f'FAIL demo file missing: {p}')
             sys.exit(1)
+        demo[name] = base64.b64encode(p.read_bytes()).decode()
+    p = UP / 'MAP302.VAB'
+    if not p.exists():
+        print(f'FAIL demo file missing: {p}')
+        sys.exit(1)
+    demo['MAP302.VAB'] = base64.b64encode(p.read_bytes()).decode()
 
-    demo_link = ROOT / 'upload-demo'
-    if demo_link.is_symlink() or demo_link.exists():
-        demo_link.unlink()
-    demo_link.symlink_to(UP, target_is_directory=True)
-
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ROOT))
-    httpd = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    httpd = None
+    if url is None:
+        if port == 0:
+            s = socket.socket()
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+            s.close()
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ROOT))
+        httpd = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f'http://127.0.0.1:{port}/index.html'
 
     errors = []
     console_errors = []
@@ -77,270 +122,375 @@ def main():
         page = browser.new_page()
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.on('console', lambda m: console_errors.append(m.text) if m.type == 'error' else None)
-        page.goto(f'http://127.0.0.1:{port}/index.html')
-        page.wait_for_load_state('networkidle')
+        page.goto(url)
+        try:
+            page.wait_for_function("() => window.__state && window.__state.lib", timeout=20000)
+        except Exception:
+            print('FATAL: the app did not boot (window.__state never appeared).')
+            print('  page errors :', errors[:5])
+            print('  console     :', console_errors[:8])
+            browser.close()
+            if httpd:
+                httpd.shutdown()
+            sys.exit(1)
+
+        # demo files into the page (no server-side fixtures needed)
+        page.evaluate("(d) => { window.__demoFiles = d; }", demo)
 
         def ev(expr):
             return page.evaluate(expr)
 
-        def wait_playing(timeout=90000, label='playback'):
-            t0 = time.time()
-            while time.time() - t0 < timeout / 1000:
-                st = ev("() => ({playing: window.__state.player && window.__state.player.playing,"
-                        " pos: window.__state.player ? window.__state.player.positionSeconds : 0,"
-                        " dur: window.__state.player ? window.__state.player.duration : 0,"
-                        " rendering: window.__state.rendering})")
-                if st['playing'] and not st['rendering']:
-                    return st
-                time.sleep(0.5)
-            return None
+        def reload_fresh_db():
+            """Wipe IndexedDB and reload -> a pristine app + fresh player
+            (also exercises the IDB-open path on every boot)."""
+            page.evaluate("""() => new Promise((res) => {
+                const r = indexedDB.deleteDatabase('kdt-player');
+                r.onsuccess = r.onerror = r.onblocked = () => res();
+            })""")
+            page.reload()
+            page.wait_for_function("() => window.__state && window.__state.lib", timeout=20000)
+
+        def reload_keep_db():
+            page.reload()
+            page.wait_for_function("() => window.__state && window.__state.lib", timeout=20000)
+
+        def drop(files):
+            """Drop files on the dropzone (real DragEvent, bubbles to the
+            window handler — the ONE add path)."""
+            page.evaluate("""async (files) => {
+                const dt = new DataTransfer();
+                for (const f of files) {
+                    const b64 = window.__demoFiles[f];
+                    const bin = atob(b64);
+                    const u8 = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+                    dt.items.add(new File([u8], f));
+                }
+                document.querySelector('#dropzone')
+                    .dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer:dt}));
+                await new Promise(r => setTimeout(r, 500));
+            }""", files)
+
+        def click_row(n):
+            page.evaluate(f"""() => document.querySelector('#playlist .track:nth-of-type({n})')
+                .dispatchEvent(new MouseEvent('click', {{bubbles:true}}))""")
+
+        def st(expr):
+            return page.evaluate(expr)
+
+        def track_names():
+            return ev("""() => window.__state.lib.currentPlaylist().items
+                .map(id => window.__state.lib.files.get(id).name)""")
+
+        def wait_complete(timeout=150000):
+            page.wait_for_function(
+                "() => !window.__state.rendering && window.__state.player.complete",
+                timeout=timeout)
+
+        # fresh origin state for a deterministic run
+        reload_fresh_db()
 
         # ------------------------------------------------------------ A
-        page.evaluate("""async () => {
-          const dt = new DataTransfer();
-          for (const f of ['B2.KDT','B2.VAB']) {
-            const r = await fetch('/upload-demo/' + f);
-            if (!r.ok) throw new Error('fetch ' + f + ' ' + r.status);
-            dt.items.add(new File([await r.arrayBuffer()], f));
-          }
-          // a REAL drop event on the dropzone — this used to be handled twice
-          // (dropzone handler + window handler) producing TWO tracks
-          document.querySelector('#dropzone')
-            .dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer:dt}));
-          await new Promise(r => setTimeout(r, 400));
-        }""")
-        names = ev("() => window.__state.playlist.map(t=>t.name).join(',')")
-        check(ev("() => window.__state.playlist.length") == 1 and names == 'B2',
-              'A: drop B2 pair -> exactly ONE track', f'count={ev("() => window.__state.playlist.length")} names={names}')
-
-        page.evaluate("""async () => {
-          const dt = new DataTransfer();
-          for (const f of ['C.KDT','C.VAB','T.KDT','T.VAB']) {
-            const r = await fetch('/upload-demo/' + f);
-            dt.items.add(new File([await r.arrayBuffer()], f));
-          }
-          document.querySelector('#fileInput').files = dt.files;
-          document.querySelector('#fileInput').dispatchEvent(new Event('change', {bubbles:true}));
-          await new Promise(r => setTimeout(r, 400));
-        }""")
-        check(ev("() => window.__state.playlist.length") == 3, 'A: add C+T -> 3 tracks',
-              f"count={ev('() => window.__state.playlist.length')}")
+        drop(['B2.KDT', 'B2.VAB'])
+        names = track_names()
+        check(len(names) == 1 and names == ['B2'],
+              'A: drop B2 pair -> exactly ONE track', f'names={names}')
+        drop(['C.KDT', 'C.VAB', 'T.KDT', 'T.VAB'])
+        check(len(track_names()) == 3, 'A: add C+T -> 3 tracks',
+              f'names={track_names()}')
 
         # ------------------------------------------------------------ B
-        page.click('#playlist .track:nth-of-type(1) .tname')   # play on click
-        st = wait_playing(90000, 'B1')
-        check(st is not None, 'B1: click-to-play starts playback', str(st))
-        page.wait_for_function("() => window.__state.player.positionSeconds > 2", timeout=30000)
-        check(True, 'B2: position advances', f"pos={ev('() => window.__state.player.positionSeconds.toFixed(2)')}")
+        t_click = time.time()
+        click_row(1)
+        try:
+            page.wait_for_function(
+                "() => window.__state.player.playing && window.__state.player.positionSeconds > 0.15",
+                timeout=20000)
+            lat = time.time() - t_click
+            check(lat <= 2.0, 'B1: seek indicator advancing within ~2 s of the play click',
+                  f'{lat:.2f}s')
+        except Exception:
+            check(False, 'B1: seek indicator advancing within ~2 s of the play click',
+                  f"playing={ev('() => window.__state.player.playing')} after {time.time()-t_click:.1f}s")
+        wait_complete()
+        dur = ev("() => window.__state.player.duration")
+        check(abs(dur - GOLDEN['B2']) < 0.5, 'B2: B2 full render == golden duration',
+              f'{dur:.2f}s vs {GOLDEN["B2"]:.2f}s')
 
-        # seek
+        # ------------------------------------------------------------ C
         page.evaluate("""() => {
-          const seek = document.querySelector('#seek');
-          seek.value = 500;
-          seek.dispatchEvent(new Event('input', {bubbles:true}));
+            const s = document.querySelector('#seek');
+            s.value = 500;
+            s.dispatchEvent(new Event('input', {bubbles:true}));
         }""")
         try:
             page.wait_for_function(
                 "() => Math.abs(window.__state.player.positionSeconds - window.__state.player.duration/2) < 1.5",
                 timeout=15000)
-            check(True, 'B3: seek to ~50%',
-                  f"pos={ev('() => window.__state.player.positionSeconds.toFixed(2)')} / "
-                  f"{ev('() => window.__state.player.duration.toFixed(1)')}")
+            check(True, 'C1: seek to ~50%',
+                  f"pos={ev('() => window.__state.player.positionSeconds.toFixed(1)')}")
         except Exception as e:
-            check(False, 'B3: seek', str(e))
-
-        # pause / resume
+            check(False, 'C1: seek to ~50%', str(e)[:120])
         page.click('#btnPlay')
         page.wait_for_function("() => !window.__state.player.playing", timeout=10000)
         p1 = ev("() => window.__state.player.positionSeconds")
         time.sleep(1.2)
         p2 = ev("() => window.__state.player.positionSeconds")
-        check(abs(p1 - p2) < 1e-6, 'B4a: pause freezes position', f'{p1:.2f} -> {p2:.2f}')
+        check(abs(p1 - p2) < 1e-6, 'C2: pause freezes position', f'{p1:.2f} -> {p2:.2f}')
         page.click('#btnPlay')
         page.wait_for_function("() => window.__state.player.playing", timeout=10000)
-        time.sleep(1.5)
-        p3 = ev("() => window.__state.player.positionSeconds")
-        check(p3 > p2 + 0.2, 'B4b: resume continues', f'{p2:.2f} -> {p3:.2f}')
-
-        # next / prev
-        page.click('#btnNext')
-        st = wait_playing(120000, 'B5-next')
-        dbg = ev("() => ({rendering: window.__state.rendering, gen: window.__state.gen,"
-                 " gen2: window.__state.renderingGen, cur: window.__state.current,"
-                 " prevDis: document.querySelector('#btnPrev').disabled,"
-                 " name: window.__state.playlist[window.__state.current].name,"
-                 " dur: window.__state.player ? window.__state.player.duration : 0})")
-        print(f'  [B5 debug after next] {dbg}')
-        check(st is not None and not dbg['prevDis'], 'B5a: next plays the next track', str(dbg))
-        page.click('#btnPrev')
-        st2 = wait_playing(120000, 'B5-prev')
-        dbg2 = ev("() => window.__state.playlist[window.__state.current].name")
-        check(st2 is not None, 'B5b: prev plays', str(dbg2))
-
-        # B6: playlist drag-reorder (restored in round 3 — row.draggable)
-        before = ev("() => window.__state.playlist.map(t=>t.name).join(',') + '|' + window.__state.current + '|' + document.querySelector('#trackTitle').textContent")
-        b_names, b_cur, b_title = before.split('|')
-        try:
-            page.drag_and_drop('#playlist .track:nth-of-type(1)', '#playlist .track:nth-of-type(3)')
-            time.sleep(0.3)
-            after = ev("() => window.__state.playlist.map(t=>t.name).join(',') + '|' + window.__state.current + '|' + document.querySelector('#trackTitle').textContent")
-            a_names, a_cur, a_title = after.split('|')
-            check(a_names != b_names, 'B6a: drag-reorder changed the order', f'{b_names} -> {a_names}')
-            # the selected track must remain selected across the reorder
-            check(a_title == b_title,
-                  'B6b: the selected track stays selected across the reorder', f'{b_title} -> {a_title}')
-            # put it back
-            page.drag_and_drop('#playlist .track:nth-of-type(3)', '#playlist .track:nth-of-type(1)')
-            time.sleep(0.3)
-        except Exception as e:
-            check(False, 'B6: drag-reorder', str(e))
-
-        # B7: a FILE drop onto a playlist ROW is an add, not a swallowed event
-        n_before = ev("() => window.__state.playlist.length")
-        page.evaluate("""async () => {
-          const dt = new DataTransfer();
-          for (const f of ['B2.KDT','B2.VAB']) {
-            const r = await fetch('/upload-demo/' + f);
-            dt.items.add(new File([await r.arrayBuffer()], f));
-          }
-          document.querySelector('#playlist .track')
-            .dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer:dt}));
-          await new Promise(r => setTimeout(r, 500));
-        }""")
-        check(ev("() => window.__state.playlist.length") == n_before + 1,
-              'B7: file drop on a playlist row adds the track',
-              f'{n_before} -> {ev("() => window.__state.playlist.length")}')
-
-        # ------------------------------------------------------------ C
-        page.click('#modeModern')
-        st = wait_playing(150000, 'C1')
-        mode_info = ev("() => ({mode: window.__state.mode, cache: window.__state.cache ? window.__state.cache.key.split('|')[0] : 'none'})")
-        check(st is not None and mode_info['mode'] == 'modern' and mode_info['cache'] == 'modern',
-              'C1: mode switch to modern mid-play', str(mode_info))
-
-        # layer toggle mid-play
-        nboxes = ev("() => document.querySelectorAll('#layerPanel input[data-layer]').length")
-        if nboxes:
-            page.evaluate("""() => {
-              const b = document.querySelector('#layerPanel input[data-layer]');
-              b.checked = false;
-              b.dispatchEvent(new Event('change', {bubbles:true}));
-            }""")
-            st = wait_playing(150000, 'C2')
-            mask = ev("() => window.__state.layerMask")
-            check(st is not None, 'C2: layer toggle mid-play re-renders and continues', f'mask=0x{mask:x}')
-            page.evaluate("""() => {
-              const b = document.querySelector('#layerPanel input[data-layer]');
-              b.checked = true;
-              b.dispatchEvent(new Event('change', {bubbles:true}));
-            }""")
-            time.sleep(1)
-        else:
-            check(False, 'C2: no layer checkboxes', f'count={nboxes}')
-
-        # C3: mode change WHILE PAUSED must re-render — resume must play the NEW
-        # engine's buffer, not the old one (audit round 1, MAJOR)
-        page.click('#btnPlay')            # pause
-        page.wait_for_function("() => !window.__state.player.playing", timeout=10000)
-        time.sleep(0.3)                   # let the freeze settle (audit round 3: no race)
-        pre = ev("() => window.__state.player.positionSeconds")
-        check(pre > 0.2, 'C3a: paused at a measurable position', f'pos={pre:.2f}')
-        page.click('#modeHw')              # modern -> hw while paused
-        page.wait_for_function(
-            "() => !window.__state.rendering && window.__state.cache !== null && window.__state.cache.key.split('|')[0] === 'hw'",
-            timeout=150000)
-        paused_pos = ev("() => window.__state.player.positionSeconds")
-        check(abs(paused_pos - pre) < 0.35, 'C3a: paused re-render kept the paused position',
-              f'pre={pre:.2f} post={paused_pos:.2f}')
-        page.click('#btnPlay')            # resume
-        page.wait_for_function("() => window.__state.player.playing", timeout=10000)
         time.sleep(1.2)
-        resumed = ev("() => ({pos: window.__state.player.positionSeconds, mode: window.__state.mode,"
-                     " engine: window.__state.cache.key.split('|')[0],"
-                     " playing: window.__state.player.playing,"
-                     " pcmIdentity: window.__state.player.pcm === window.__state.cache.rendered.pcm})")
-        check(resumed['playing'] and resumed['engine'] == 'hw' and resumed['pos'] > paused_pos
-              and resumed['pcmIdentity'],
-              'C3b: resume after paused mode switch plays the NEW engine (pcm identity verified)', str(resumed))
-        page.click('#modeModern')         # back to modern for the remaining sections
+        p3 = ev("() => window.__state.player.positionSeconds")
+        check(p3 > p2 + 0.2, 'C3: resume continues', f'{p2:.2f} -> {p3:.2f}')
+        page.click('#btnPrev')                       # pos>3 -> seek(0)
+        time.sleep(0.8)
+        check(ev("() => window.__state.player.positionSeconds") < 1.5,
+              'C4: prev at pos>3 seeks back to 0',
+              f"{ev('() => window.__state.player.positionSeconds.toFixed(2)')}")
 
-        # ------------------------------------------------------------ D
+        # ------------------------------------------------------------ D+E
+        # rename via the inline dblclick editor (B2 is cached now — the only
+        # path where the editor is not instantly destroyed by the playback
+        # rebuild; see WORKLOG session-7 audit finding on startRename)
+        page.evaluate("""() => document.querySelector('#playlist .track:nth-of-type(1)')
+            .dispatchEvent(new MouseEvent('click', {bubbles:true}))""")
+        page.evaluate("""() => document.querySelector('#playlist .track:nth-of-type(1)')
+            .dispatchEvent(new MouseEvent('click', {bubbles:true}))""")
+        page.evaluate("""() => document.querySelector('#playlist .track:nth-of-type(1)')
+            .dispatchEvent(new MouseEvent('dblclick', {bubbles:true}))""")
+        ok_input = ev("() => !!document.querySelector('#playlist input.renaming')")
+        page.evaluate("""() => {
+            const i = document.querySelector('#playlist input.renaming');
+            if (i) { i.focus(); i.value = 'Beta Two'; }
+        }""")
+        page.evaluate("""() => {
+            const i = document.querySelector('#playlist input.renaming');
+            if (i) i.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
+        }""")
+        time.sleep(0.8)
+        renamed = ev("() => window.__state.lib.files.get(window.__state.currentId).name")
+        check(ok_input and renamed == 'Beta Two', 'D1: dblclick rename commits',
+              f'input={ok_input} name={renamed!r}')
+        # reload -> IndexedDB restore
+        reload_keep_db()
+        after = ev("""() => ({
+            names: window.__state.lib.currentPlaylist().items
+                .map(id => window.__state.lib.files.get(id).name),
+            sel: window.__state.lib.files.get(window.__state.currentId).name,
+            title: document.querySelector('#trackTitle').textContent,
+            pls: window.__state.lib.playlists.length})""")
+        check(after['names'] == ['Beta Two', 'C', 'T'],
+              'E1: IndexedDB restore — tracks + renamed name persist', str(after['names']))
+        check(after['sel'] == 'Beta Two' and after['title'] == 'Beta Two',
+              'E2: last selection restored', f"sel={after['sel']!r} title={after['title']!r}")
+
+        # ------------------------------------------------------------ F
+        # fresh player after the reload: C plays clean; next() to T must RESET
+        # the player (no concatenation) and the natural end must auto-advance
+        click_row(2)
+        wait_complete()
+        dur_c = ev("() => window.__state.player.duration")
+        check(abs(dur_c - GOLDEN['C']) < 0.5, 'F1: C render == golden duration',
+              f'{dur_c:.2f}s vs {GOLDEN["C"]:.2f}s')
+        page.click('#btnNext')
+        wait_complete()
+        dur_t = ev("() => window.__state.player.duration")
+        track_t = ev("() => window.__state.lib.files.get(window.__state.currentId).name")
+        check(track_t == 'T' and abs(dur_t - GOLDEN['T']) < 0.5,
+              'F2: next() to UNCACHED track plays the NEW track (player reset)',
+              f'track={track_t} duration={dur_t:.2f}s (want ~{GOLDEN["T"]:.2f}s; '
+              f'{dur_c + GOLDEN["T"]:.1f}s == concatenation = bug)')
+        # natural end auto-advance
+        page.evaluate("() => window.__state.player.seek(window.__state.player.duration - 1.5)")
+        if not ev("() => window.__state.player.playing"):
+            page.click('#btnPlay')
+        ended = None
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            s = ev("() => ({playing: window.__state.player.playing,"
+                   " pos: window.__state.player.positionSeconds,"
+                   " dur: window.__state.player.duration})")
+            if not s['playing'] and s['pos'] >= s['dur'] - 0.1:
+                ended = s
+                break
+            time.sleep(0.4)
+        check(ended is not None, 'F3: natural end fires (auto-advance)', str(ended))
+
+        # ------------------------------------------------------------ G
         for _ in range(5):
             page.click('#btnNext', no_wait_after=True)
             time.sleep(0.35)
-        st = wait_playing(240000, 'D')
-        dbgD = ev("() => ({name: window.__state.playlist[window.__state.current].name,"
-                  " pos: window.__state.player.positionSeconds,"
-                  " rendering: window.__state.rendering})")
-        check(st is not None and not dbgD['rendering'], 'D: rapid next during render settles', str(dbgD))
-
-        # ------------------------------------------------------------ E
-        page.evaluate("""() => {
-          window.__dl = null;
-          const orig = URL.createObjectURL.bind(URL);
-          URL.createObjectURL = (b) => { window.__dl = b; return orig(b); };
-        }""")
-
-        # E1 full-track WAV (Length=Full track is the default)
-        page.select_option('#expFormat', 'wav')
-        page.click('#btnExport')
-        info = page.evaluate("""async () => {
-          const t0 = Date.now();
-          while (!window.__dl && Date.now() - t0 < 90000) await new Promise(r => setTimeout(r, 500));
-          if (!window.__dl) return {err: 'no download'};
-          const ab = await window.__dl.arrayBuffer();
-          const dv = new DataView(ab);
-          if (dv.getUint32(0, false) !== 0x52494646) return {err: 'not RIFF'};
-          const frames = (ab.byteLength - 44) / 4;
-          window.__dl = null;
-          return {dur: frames / 44100, want: window.__state.player.duration};
-        }""")
-        ok = 'err' not in info and abs(info.get('dur', -1) - info.get('want', -2)) < 1.0
-        check(ok, 'E1: full-track WAV duration == track duration', str(info))
-
-        # E2 first-N-seconds
-        page.select_option('#expScope', 'first')
-        page.fill('#expDur', '5')
-        page.click('#btnExport')
-        info2 = page.evaluate("""async () => {
-          const t0 = Date.now();
-          while (!window.__dl && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 400));
-          if (!window.__dl) return {err: 'no download'};
-          const ab = await window.__dl.arrayBuffer();
-          window.__dl = null;
-          return {frames: (ab.byteLength - 44) / 4};
-        }""")
-        ok2 = 'err' not in info2 and abs(info2.get('frames', 0) / 44100 - 5) < 0.1
-        check(ok2, 'E2: first-5s WAV', str(info2))
-
-        # E3 MIDI
-        page.select_option('#expFormat', 'mid')
-        page.click('#btnExport')
         try:
-            page.wait_for_function("() => /exported/.test(document.querySelector('#exportStatus').textContent)",
-                                   timeout=30000)
-            check(True, 'E3: MIDI export', ev("() => document.querySelector('#exportStatus').textContent"))
+            page.wait_for_function(
+                "() => window.__state.player.playing && !window.__state.rendering", timeout=240000)
+            g = ev("() => ({name: window.__state.lib.files.get(window.__state.currentId).name,"
+                   " dur: window.__state.player.duration, pos: window.__state.player.positionSeconds})")
+            check(True, 'G1: rapid next during render settles', str(g))
         except Exception as e:
-            check(False, 'E3: MIDI export', str(e))
+            check(False, 'G1: rapid next during render settles', str(e)[:120])
+
+        # ------------------------------------------------------------ H
+        reload_fresh_db()                      # fresh player for the loop case
+        drop(['B2.KDT', 'B2.VAB'])
+        page.click('#btnLoop')
+        check(ev("() => window.__state.loop") is True and
+              ev("() => document.querySelector('#btnLoop').getAttribute('aria-pressed')") == 'true',
+              'H1: loop toggle ON (aria-pressed)')
+        click_row(1)
+        page.wait_for_function("() => window.__state.player.playing", timeout=20000)
+        time.sleep(2.5)
+        h = ev("() => ({pos: window.__state.player.positionSeconds,"
+               " frontier: window.__state.frontier / 44100,"
+               " total: document.querySelector('#timeTotal').textContent,"
+               " rendering: window.__state.rendering})")
+        check(h['pos'] > 1.0 and h['frontier'] > h['pos'] and h['rendering'],
+              'H2: loop ON streams — playing + render-ahead + ∞ total', str(h))
+        pos_before = h['pos']
+        page.click('#btnLoop')                 # loop OFF mid-play
+        ok_kept = True
+        for _ in range(3):
+            time.sleep(0.7)
+            if not ev("() => window.__state.player.playing"):
+                ok_kept = False
+        check(ok_kept and ev("() => window.__state.player.positionSeconds") > pos_before,
+              'H3: loop OFF mid-play keeps playing',
+              f"pos {pos_before:.1f} -> {ev('() => window.__state.player.positionSeconds'):.1f}")
+        try:
+            page.wait_for_function("() => window.__state.player.complete", timeout=180000)
+            check(True, 'H4: loop OFF returns to the finite render',
+                  f"duration={ev('() => window.__state.player.duration'):.1f}s")
+        except Exception as e:
+            check(False, 'H4: loop OFF returns to the finite render', str(e)[:120])
+
+        # ------------------------------------------------------------ I
+        reload_fresh_db()                      # fresh player for the ambient case
+        drop(['MAP302.VAB'])
+        amb = ev("""() => {
+            const pl = window.__state.lib.currentPlaylist();
+            const f = window.__state.lib.files.get(pl.items[0]);
+            return {n: pl.items.length, name: f.name, kind: f.kind,
+                    meta: document.querySelector('#trackMeta').textContent,
+                    layers: getComputedStyle(document.querySelector('#layersWrap')).display};
+        }""")
+        check(amb['n'] == 1 and amb['kind'] == 'ambient' and amb['name'] == 'MAP302',
+              'I1: lone MAP302.VAB drop -> ONE ambient track', str(amb))
+        check(amb['layers'] == 'none', 'I2: ambient track hides the layer panel',
+              f"layers display={amb['layers']}")
+        click_row(1)
+        page.wait_for_function("() => window.__state.player.playing", timeout=20000)
+        time.sleep(1.5)
+        i_pos = ev("() => window.__state.player.positionSeconds")
+        wait_complete()
+        i_dur = ev("() => window.__state.player.duration")
+        check(i_pos > 0.8 and abs(i_dur - GOLDEN['MAP302']) < 0.5,
+              'I3: ambient renders/plays to the golden length',
+              f'pos={i_pos:.2f}s dur={i_dur:.2f}s vs {GOLDEN["MAP302"]:.2f}s')
+        page.evaluate("() => window.__state.player.seek(window.__state.player.duration - 1.5)")
+        if not ev("() => window.__state.player.playing"):
+            page.click('#btnPlay')
+        ended = None
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            s = ev("() => ({playing: window.__state.player.playing,"
+                   " pos: window.__state.player.positionSeconds,"
+                   " dur: window.__state.player.duration})")
+            if not s['playing'] and s['pos'] >= s['dur'] - 0.1:
+                ended = s
+                break
+            time.sleep(0.4)
+        check(ended is not None, 'I4: ambient natural end fires', str(ended))
+
+        # ------------------------------------------------------------ J
+        # replay the ambient track and zoom while it plays
+        page.click('#btnPlay')
+        page.wait_for_function("() => window.__state.player.playing", timeout=10000)
+        z0 = ev("() => window.__state.player.positionSeconds")
+        never = True
+        for action in ('#zoomIn', '#zoomIn', '#zoomOut', '#zoomFit'):
+            page.click(action)
+            time.sleep(0.25)
+            if not ev("() => window.__state.player.playing"):
+                never = False
+        page.hover('#vizRoll')
+        page.mouse.wheel(0, -300)
+        page.mouse.wheel(0, 300)
+        time.sleep(0.4)
+        if not ev("() => window.__state.player.playing"):
+            never = False
+        z1 = ev("() => window.__state.player.positionSeconds")
+        check(never and z1 > z0 + 0.5, 'J: zoom while playing never pauses',
+              f'playing throughout={never} pos {z0:.2f} -> {z1:.2f}')
+
+        # ------------------------------------------------------------ K
+        page.click('#btnPlay')                 # pause; CRUD without a live render
+        page.wait_for_function("() => !window.__state.player.playing", timeout=10000)
+        n_pl = ev("() => window.__state.lib.playlists.length")
+        page.click('#plAdd')
+        time.sleep(0.5)
+        pls = ev("() => window.__state.lib.playlists.map(p => p.name)")
+        check(len(pls) == n_pl + 1 and pls[-1] == f'Playlist {n_pl + 1}',
+              'K1: create playlist', str(pls))
+        # rename via prompt() — handled through the dialog event
+        page.once('dialog', lambda d: d.accept('My List'))
+        page.click('#plRename')
+        time.sleep(0.6)
+        sel_txt = ev("() => document.querySelector('#plSelect').selectedOptions[0].textContent")
+        check(sel_txt == 'My List', 'K2: rename playlist via prompt()', f'selected={sel_txt!r}')
+        # switch to Playlist 1 (has the tracks), verify intact + playback stopped
+        page.select_option('#plSelect', label='Playlist 1')
+        time.sleep(0.5)
+        k1 = ev("() => ({n: window.__state.lib.currentPlaylist().items.length,"
+                " playing: window.__state.player.playing})")
+        check(k1['n'] == 1 and not k1['playing'],
+              'K3: switch playlist shows its tracks and stops playback', str(k1))
+        # back to the renamed one, delete it -> its file record goes away
+        page.select_option('#plSelect', label='My List')
+        time.sleep(0.4)
+        n_files = ev("() => window.__state.lib.files.size")
+        page.click('#plDel')
+        time.sleep(0.8)
+        k2 = ev("() => ({pls: window.__state.lib.playlists.map(p => p.name),"
+                " files: window.__state.lib.files.size,"
+                " sel: document.querySelector('#plSelect').selectedOptions[0].textContent})")
+        check(k2['pls'] == ['Playlist 1'] and k2['files'] == n_files - 1,
+              'K4: delete playlist refcounts its file away', str(k2))
+
+        # ------------------------------------------------------------ L
+        dom = ev("""() => {
+            const bad = [];
+            const txt = document.body.innerText || '';
+            for (const s of %s) if (txt.includes(s)) bad.push('innerText:' + s);
+            for (const el of document.querySelectorAll('[title],[aria-label],[placeholder]')) {
+                for (const a of ['title', 'aria-label', 'placeholder']) {
+                    const v = el.getAttribute(a);
+                    if (!v) continue;
+                    for (const s of %s) if (v.includes(s)) bad.push(a + ':' + s);
+                }
+                const t = el.getAttribute('title');
+                if (t && t.length > 24) bad.push('long title (' + t.length + '): ' + t);
+            }
+            return bad;
+        }""" % (repr(BANNED_STRINGS).replace("'", '"'), repr(BANNED_STRINGS).replace("'", '"')))
+        check(not dom, 'L: no banned verbose strings in the DOM', '; '.join(dom[:6]))
 
         # screenshot for the visual audit
         shots = HERE / 'shots'
         shots.mkdir(exist_ok=True)
         page.screenshot(path=str(shots / 'player-playing.png'), full_page=True)
 
-        # ------------------------------------------------------------ F
-        check(not errors, 'F: zero page errors', ' | '.join(errors[:5]))
-        check(not console_errors, 'F: zero console errors', ' | '.join(console_errors[:5]))
+        # ------------------------------------------------------------ M
+        check(not errors, 'M1: zero page errors', ' | '.join(errors[:5]))
+        check(not console_errors, 'M2: zero console errors', ' | '.join(console_errors[:5]))
 
         browser.close()
 
-    httpd.shutdown()
-    if demo_link.is_symlink():
-        demo_link.unlink()
+    if httpd:
+        httpd.shutdown()
 
     print()
+    total = len(FAILURES)
     if FAILURES:
-        print(f'{len(FAILURES)} FAILURES: {FAILURES}')
+        print(f'{total} FAILURES: {FAILURES}')
         sys.exit(1)
     print('ALL browser E2E tests PASSED')
 

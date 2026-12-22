@@ -160,6 +160,8 @@ function trackRowClass(t) {
 
 function renderPlaylist() {
   const el = $('#playlist');
+  // an inline rename is open — rebuilding the list would destroy its input
+  if (el.querySelector('.renaming')) return;
   const tracks = playlistTracks();
   $('#plCount').textContent = tracks.length ? `${tracks.length}` : '';
   if (!tracks.length) {
@@ -224,9 +226,12 @@ function startRename(row, t) {
   row.classList.add('renaming-row');
   input.focus();
   input.select();
+  let committed = false;
   const commit = (save) => {
+    if (committed) return;
+    committed = true;
     const v = input.value.trim();
-    input.replaceWith(nameEl);
+    try { input.replaceWith(nameEl); } catch (e) {}
     row.classList.remove('renaming-row');
     if (save && v && v !== t.name) {
       state.lib.renameTrack(t.id, v).then(() => {

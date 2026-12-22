@@ -13,8 +13,8 @@
 // renaming a track must NOT change its layer mapping, so the game layer set
 // is derived from `stem`, never from the display `name`.
 
-import { lookupAmbient } from './ambient.js';
-import { VabHdr } from './libsd.js';
+import { lookupAmbient } from './core/ambient.js';
+import { VabHdr } from './core/libsd.js';
 
 export class Library {
   constructor() {
