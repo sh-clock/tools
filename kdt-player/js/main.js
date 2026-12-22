@@ -28,7 +28,9 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => document.querySelectorAll(s);
 
 const SAMPLE_RATE = 44100;
-const START_LEAD = 0.8;         // seconds of lead before playback starts
+const START_LEAD = 1.05;        // seconds of lead before playback starts (must
+                                // exceed the 1 s chunk seal so the first source
+                                // starts at its scheduled time, not "now")
 const CACHE_MAX_BYTES = 192 * 1024 * 1024;
 
 const state = {
@@ -468,6 +470,9 @@ async function playFrom(sec) {
       if (state.gen !== gen) return;
       state.frontier = total;
       state.player.append(chunk);
+      // the live viz object's duration grows with the frontier (otherwise the
+      // piano roll stays blind during streamed playback — pixel-audit finding)
+      if (liveObj) { liveObj.duration = total / SAMPLE_RATE; viz.setDuration(liveObj.duration); }
       if (state.pendingSeek != null && total >= state.pendingSeek) {
         const target = state.pendingSeek / SAMPLE_RATE;
         const wasPlaying = state.pendingSeekPlaying;
@@ -483,7 +488,13 @@ async function playFrom(sec) {
       loop: wantLoop, streaming: wantLoop, gate: wantLoop ? makeGate(signal) : null,
       signal,
       onFrontier,
-      onLiveEvents: (evs) => { if (state.gen === gen) { events.push(...evs); ensureLive(); viz.appendEvents ? viz.appendEvents(evs) : viz.setSong(ensureLive()); } },
+      onLiveEvents: (evs) => {
+        if (state.gen !== gen) return;
+        events.push(...evs);
+        const fresh = !liveObj;
+        ensureLive();                                   // first time: setSong ingests ALL events
+        if (!fresh) viz.appendEvents(evs);              // afterwards: append only the delta
+      },
       onSnapshot: (s) => { if (state.gen === gen) { snapshots.push(s); ensureLive(); } },
       onProgress: (p) => {
         if (state.gen !== gen) return;
@@ -803,6 +814,8 @@ async function playFromPaused(pos) {
         if (state.gen !== gen) return;
         state.frontier = total;
         state.player.append(chunk);
+        liveObj.duration = total / SAMPLE_RATE;   // keep the roll window live
+        viz.setDuration(liveObj.duration);
         if (state.pendingRestore && total >= Math.round(state.pendingRestore.pos * SAMPLE_RATE)) {
           const pp = state.pendingRestore.pos;
           state.pendingRestore = null;
@@ -811,7 +824,7 @@ async function playFromPaused(pos) {
           setRowStatus(t.id, state.loop ? '∞' : fmtTime(total / SAMPLE_RATE));
         }
       },
-      onLiveEvents: (evs) => { if (state.gen === gen) events.push(...evs); },
+      onLiveEvents: (evs) => { if (state.gen === gen) { events.push(...evs); viz.appendEvents(evs); } },
       onSnapshot: (s) => { if (state.gen === gen) snapshots.push(s); },
       onProgress: (p) => { if (state.gen === gen) setStatus(p.phase === 'tail' ? 'release tail…' : 'rendering ' + fmtTime(p.seconds)); },
       onYield: () => new Promise(r => setTimeout(r, 0)),
@@ -1164,6 +1177,7 @@ async function init() {
   viz.render(0);
   setStatus('ready');
   window.__state = state;
+  window.__viz = viz;   // test/audit introspection
 }
 
 window.addEventListener('DOMContentLoaded', () => { init(); });

@@ -58,6 +58,8 @@ async function runRender({
   engine, keyOffAtEnd, endCheck,      // endCheck(step) -> {type:'cut'|'tail', ...} | null
   onProgress = null, onYield = null, signal = null,
   onFrontier = null,                  // (totalFrames) => void — progressive playback
+  onLiveEvents = null,                // (events[]) => void — streaming viz feed
+  onSnapshot = null,                  // (snapshot) => void — streaming viz feed
   gate = null,                        // async () => void, awaited per step (throttle);
                                       // the render idles while it resolves slowly
   streaming = false,                  // true: pcm is not retained (pushed via onFrontier)
@@ -90,7 +92,9 @@ async function runRender({
       data[i * 2] = ((v.on ? 0x8000 : 0) | (v.env & 0x7FFF)) >>> 0;
       data[i * 2 + 1] = ((v.note & 0x7F) | ((v.chan & 0xF) << 8) | ((v.prog & 0x7F) << 16)) >>> 0;
     }
-    snapshots.push({ t, data });
+    const snap = { t, data };
+    snapshots.push(snap);
+    if (onSnapshot) onSnapshot(snap);
   };
   takeSnapshot(0);
   let nextSnapT = STEP_SECONDS;
@@ -99,6 +103,16 @@ async function runRender({
   let stepCount = 0;
   let phase = 'render';
   const report = () => { if (onProgress) onProgress({ phase, seconds: frames() / SAMPLE_RATE }); };
+
+  // events: collect locally AND feed the streaming viz live (main.js passes
+  // onLiveEvents for streamed playback — before this hook existed the live
+  // piano roll never received a single event during streaming)
+  const eventsLocal = [];
+  const prevOnEvents = engine.onEvents;
+  engine.onEvents = (evs) => {
+    for (const e of evs) eventsLocal.push(e);
+    if (onLiveEvents && evs.length) onLiveEvents(evs);
+  };
 
   for (;;) {
     if (signal && signal.cancelled) throw new RenderCancelled();
@@ -197,9 +211,10 @@ async function runRender({
   // exact-size copy (do not retain the up-to-2x growth buffer)
   const out = new Float32Array(pcmLen);
   out.set(pcm.subarray(0, pcmLen));
+  engine.onEvents = prevOnEvents;
 
   if (onProgress) onProgress({ phase: 'done', seconds: (out.length >> 1) / SAMPLE_RATE });
-  return { pcm: out, snapshots };
+  return { pcm: out, snapshots, events: eventsLocal };
 }
 
 /** KDT full-track render. */
@@ -212,6 +227,8 @@ export async function renderFullTrack({
   onYield = null,
   signal = null,
   onFrontier = null,
+  onLiveEvents = null,              // streaming viz feed (called per event batch)
+  onSnapshot = null,                // streaming viz feed (called per 30 Hz snapshot)
   gate = null,                     // per-step throttle (streaming playback)
   streaming = false,               // push-only mode (unbounded loop-on playback)
   maxSeconds = 480,                // cap for loop-on renders (finite comparisons)
@@ -219,8 +236,6 @@ export async function renderFullTrack({
 }) {
   const engine = mode === 'modern' ? new ModernEngine() : new HwEngine();
   engine.layerConfig = layerConfig || new LayerConfig(0, 0x7F, false);
-  const events = [];
-  engine.onEvents = (evs) => { for (const e of evs) events.push(e); };
   engine.load(kdt, vab);
   engine.play();
 
@@ -236,7 +251,7 @@ export async function renderFullTrack({
 
   const rendered = await runRender({
     engine, keyOffAtEnd: !loop, endCheck,
-    onProgress, onYield, signal, onFrontier, gate,
+    onProgress, onYield, signal, onFrontier, onLiveEvents, onSnapshot, gate,
     streaming: loop && streaming, maxFrames, capKeyOff: capKeyOff && loop,
   });
   let outPcm = rendered.pcm;
@@ -246,7 +261,7 @@ export async function renderFullTrack({
     sampleRate: SAMPLE_RATE,
     duration: (outPcm.length >> 1) / SAMPLE_RATE,
     loop: null,
-    events,
+    events: rendered.events,
     snapshots: rendered.snapshots,
     kind: 'kdt',
     engine: mode,
@@ -262,6 +277,8 @@ export async function renderAmbient({
   onYield = null,
   signal = null,
   onFrontier = null,
+  onLiveEvents = null,
+  onSnapshot = null,
   gate = null,
   streaming = false,
   maxSeconds = 480,
@@ -278,6 +295,7 @@ export async function renderAmbient({
     };
   }
   engine.start();
+  if (onLiveEvents && events.length) onLiveEvents(events);   // key-ons at t≈0
 
   // per-voice wrap bookkeeping (loop OFF end: all wrapped once → room-stop)
   const wrapCount = () => {
@@ -294,7 +312,7 @@ export async function renderAmbient({
 
   const rendered = await runRender({
     engine, keyOffAtEnd: !loop, endCheck,
-    onProgress, onYield, signal, onFrontier, gate,
+    onProgress, onYield, signal, onFrontier, onSnapshot, gate,
     streaming: loop && streaming, maxFrames, capKeyOff: capKeyOff && loop,
   });
   let outPcm = rendered.pcm;

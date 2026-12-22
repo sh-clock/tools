@@ -100,6 +100,21 @@ export class Visualizer {
     this._rollBitmap = null;
   }
 
+  /** Streaming: grow the song duration as the render frontier advances.
+   *  Without this the roll's window stays at the initial 0.001 s — the
+   *  playhead pins to the right edge and no notes are ever in-window
+   *  (caught by the pixel audit: phCol==W-1, noteCols==10 during playback). */
+  setDuration(seconds) {
+    const d = Math.max(0.001, seconds);
+    // rebuild only on a meaningful growth (>= 1 s or 10%) — the bitmap build
+    // is O(spans) and the frontier advances ~1 s at a time anyway
+    if (d < this.duration + Math.min(1, this.duration * 0.1)) return;
+    this.duration = d;
+    this._rollBitmap = null;
+    if (!this.zoomSpan) this.zoomSpan = 0;   // fit view follows the growth
+    if (this.zoomT0 > Math.max(0, d - (this.zoomSpan || 0))) this.zoomT0 = 0;
+  }
+
   appendSnapshot(snap) {
     if (!snap) return;
     if (!this.snapshots) this.snapshots = [];

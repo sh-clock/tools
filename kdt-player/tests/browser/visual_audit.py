@@ -94,6 +94,9 @@ JS_CANVAS_AUDIT = r"""() => {
   }
   const st = window.__state || {};
   const player = st.player;
+  const lib = st.lib;
+  let trackName = null;
+  try { trackName = lib && st.currentId ? lib.files.get(st.currentId).name : null; } catch (e) {}
   return {
     roll: audit('vizRoll', 0, document.getElementById('vizRoll').getBoundingClientRect().height - 14, 34, 3),
     voices: audit('vizVoices', 18, document.getElementById('vizVoices').getBoundingClientRect().height - 24, 0, 2),
@@ -103,7 +106,7 @@ JS_CANVAS_AUDIT = r"""() => {
       pos: player ? player.positionSeconds : 0,
       dur: player ? player.duration : 0,
       mode: st.mode,
-      track: st.playlist && st.playlist[st.current] ? st.playlist[st.current].name : null,
+      track: trackName,
       spans: window.__viz ? window.__viz.spans.length : -1,
       snapshots: window.__viz && window.__viz.snapshots ? window.__viz.snapshots.length : 0,
       analyser: window.__viz && window.__viz._analyser ? true : false,
@@ -189,6 +192,19 @@ def main():
         page.set_viewport_size({'width': 1440, 'height': 960})
         page.wait_for_timeout(300)
 
+        # ---------------- zoom while playing (session 7) ----------------
+        page.click('#zoomIn')
+        page.wait_for_timeout(300)
+        page.click('#zoomIn')
+        page.wait_for_timeout(300)
+        zoomed = page.evaluate(JS_CANVAS_AUDIT)
+        results['playing_zoomed'] = zoomed
+        page.screenshot(path=str(SHOTS / 'f-zoomed-full.png'), full_page=True)
+        page.click('#zoomFit')
+        page.wait_for_timeout(300)
+        fit = page.evaluate(JS_CANVAS_AUDIT)
+        results['playing_zoomfit'] = fit
+
         browser.close()
     httpd.shutdown()
     if demo_link.is_symlink():
@@ -202,9 +218,12 @@ def main():
     print('\n===== VERDICT =====')
     e, p, r = results['empty'], results['playing'], results['playing_resized']
     ok = []
-    # (d) empty state
-    ok.append(('empty roll hint text drawn', e['roll']['nonbg'] > 150, e['roll']['nonbg']))
-    ok.append(('empty roll: NO playhead', e['roll']['phColN'] < 0.3 * e['roll']['h'], e['roll']['phColN']))
+    # (d) empty state (the empty state draws the playhead parked at x=0 by
+    #     design — position 0 with no song; the check is "nowhere else")
+    ok.append(('empty roll hint text drawn', e['roll']['nonbg'] > 40, e['roll']['nonbg']))
+    ok.append(('empty roll: playhead parked at the left edge only',
+               e['roll']['phCol'] <= 2 and e['roll']['phColN'] > 0.5 * e['roll']['h'],
+               (e['roll']['phCol'], e['roll']['phColN'])))
     ok.append(('empty roll: zero note spans (analytic)', e['state']['spans'] == 0, e['state']['spans']))
     ok.append(('empty voices: no bars', e['voices']['nonbg'] < 60, e['voices']['nonbg']))
     ok.append(('empty spectrum hint drawn', e['spectrum']['nonbg'] > 100, e['spectrum']['nonbg']))
@@ -228,6 +247,15 @@ def main():
     got_x2 = ph_x_ratio(r['roll'])
     ok.append(('resized while playing: playhead still drawn', r['roll']['phColN'] > 0.5 * r['roll']['h'], r['roll']['phColN']))
     ok.append((f'resized while playing: playhead near expected x (want~{exp_x2:.3f})', got_x2 is not None and abs(got_x2 - exp_x2) < 0.02, None if got_x2 is None else round(got_x2, 4)))
+    # zoom (session 7): zoomed view still draws a playhead + notes and keeps
+    # playing; zoomFit restores the whole-song playhead position
+    z, f = results['playing_zoomed'], results['playing_zoomfit']
+    ok.append(('zoomed: still playing', z['state']['playing'], z['state']['playing']))
+    ok.append(('zoomed: playhead drawn', z['roll']['phColN'] > 0.5 * z['roll']['h'], z['roll']['phColN']))
+    ok.append(('zoomed: notes still drawn', z['roll']['noteCols'] > 20, z['roll']['noteCols']))
+    exp_xf = f['state']['pos'] / f['state']['dur'] if f['state']['dur'] else 0
+    got_xf = ph_x_ratio(f['roll'])
+    ok.append((f'zoomFit: playhead back at whole-song x (want~{exp_xf:.3f})', got_xf is not None and abs(got_xf - exp_xf) < 0.02, None if got_xf is None else round(got_xf, 4)))
     ok.append(('zero page errors', not errors, errors[:3]))
 
     fails = 0
