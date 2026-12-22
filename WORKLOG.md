@@ -1672,3 +1672,22 @@ recycle; keep ALL refs under /home/z/my-project/ref/)
   MAP603(198) MEP604(199) MAP700(200) MAP701(201) MAP702(202) MAP703(203) MAP001_2(204).
   Reverb depths (sd_dat.c:31-37) indexed task-170: [20,10,40,40,60,60,60,20,20,20,40,40,
   60,60,60,60,40,20,20,60,60,120,20,10,20,60,20,20,120,20,20,40,40,40,20,0].
+
+### Session 7 finding F1 (loop design change — MEASURED, not assumed)
+
+The planned "2-pass finite buffer + loop segment" for KDT loop-ON was tested on B2
+(scripts/loopcheck.mjs / diffseg.mjs): all 10 tracks rewind in the SAME tick
+(perfectly aligned; loop region 80.503 s, pass 1 = 81.909 s incl. a ~1.4 s pre-marker
+intro), but audio[pass2] != audio[pass3] — mean |diff| 0.035, max 0.43, FIRST DIFF AT
+SAMPLE 0, diffs distributed across the whole segment. Cross-pass state (voices keyed in
+the pre-marker intro that are never keyed off again — their key-offs live in the intro
+data which is never replayed — plus their sample phase drift, and dependent reverb) does
+NOT repeat with the region period. A finite buffer loop is therefore NOT exact.
+
+DECISION: loop-ON playback uses the STREAMING model (the user's own suggestion):
+the render runs ahead of the playhead indefinitely — the driver continues exactly as
+the game does; bit-exact by construction. Loop-ON renders are infinite (capped by the
+480 s guard with a graceful tailed finish). Memory is bounded by a retention window in
+the player (drop PCM older than the window behind the playhead; never the playing
+chunk). Loop-OFF renders stay finite (first pass + tail) — goldens unchanged.
+Audio EXPORTS always use the loop-off (finite once-through) render.
