@@ -1898,3 +1898,65 @@ UNRESOLVED (next session MUST pick these up):
 3. Agents B (app/player/library audit) and C (tests audit) never ran — the Task tool
    transport failed repeatedly. RE-RUN the full audit loop per the commandments.
 4. rapid-next.sh not re-run this session.
+
+### SESSION 7 CONTINUATION (main agent, 2026-12-22) — unresolved items closed + new fixes
+
+Previous context ran out mid-audit; this continuation re-verified everything and closed
+the four unresolved items from the close-out. ALL SUITES GREEN at HEAD after fixes.
+
+RE-VERIFIED AT 299580d (before new work): compare --extra 6/6 (B2_full/C_full/T_full/
+B2_loopon/MAP302_amb/MAP302_loopon byte-identical), compare --all 40/40, stress corpus
+40/40, modernEngine/midi(4450)/sf2/flac(491)/mp3(48)/driverCheck ALL PASS. Harness
+rebuilt from source. HW output remains 100% byte-identical to the game-code reference.
+
+FIXES THIS SESSION (each proven live before commit):
+1. RENAME (unresolved #1) — root cause was NOT the test: Chromium suppresses the
+   dblclick DISPATCH when the click handler synchronously rebuilds the row between
+   the two presses (select() → renderPlaylist() replaced the target node; probes:
+   blocked-handler dblclick fires, real-handler does not; detail=2 present, so the
+   browser tracked the double-click). Fix:
+   - updateRowClasses(): in-place active/playing class sync; select(), togglePlayPause(),
+     playFrom/playFromPaused completion, onended, stopPlayback no longer rebuild.
+   - row click on the CURRENT track → togglePlayPause() (no rebuild, standard player
+     behavior; different track → select+playFrom as before).
+   - Rows are no longer draggable=true (draggable subtrees ALSO suppress dblclick);
+     reorder uses a .grip drag handle; ✎ rename button added; dblclick kept.
+   - E2E D1/D2/D3/D4 (dblclick rename, ✎ rename, Escape cancel, grip reorder) PASS
+     live; E1/E2 verify persistence across reload.
+2. E2E suite (unresolved #2) — fixed the __demoFiles injection (page.evaluate died on
+   the first reload; now add_init_script), trusted clicks (click_row via CDP), F3
+   rewritten to detect the auto-advance (polling playing==false raced the ~300 ms
+   lead window), K section updated for switch-on-create. ALL 30 checks PASS.
+3. StreamPlayer.stop() full reset — stop() kept chunks/totalFrames/complete, so a new
+   track's stream CONCATENATED onto the previous song (E2E F2: T = 207 s == C 110.8 +
+   T 96.2). stop() now clears the stream (all call sites are teardown contexts).
+4. Loop gate polarity — the shipped "A1 fix" was inverted (proceed when AHEAD): at
+   start frontier=0 < need=1.5 s with the render itself gated → deadlock (E2E H2
+   never played). Correct semantics: release while BEHIND the playhead target, idle
+   while ≥1.5 s ahead, race unthrottled to a pending seek. H2/H3/H4 PASS.
+5. #plAdd now switches to the created playlist (rename/delete acted on the OLD
+   playlist — K caught 'Playlist 1' being renamed instead of 'Playlist 2').
+6. LIVE VIZ FEED WAS DEAD for streamed playback (pixel audit): main.js passed
+   onLiveEvents/onSnapshot but fulltrack.js never accepted them (silently dropped);
+   the live object's duration stayed 0 → playhead pinned right, zero notes/snapshots.
+   Fixed: runRender collects events AND feeds onLiveEvents per batch, takeSnapshot
+   feeds onSnapshot; renderFullTrack/renderAmbient thread the callbacks; main.js
+   ensureLive double-ingestion guard; visualizer.setDuration() grows the window
+   (throttled); window.__viz re-exposed. Pixel audit: 22/22 (was 8/22).
+7. StreamPlayer scheduler rewrite (found via the audit's spectrum probe: 1726 live
+   BufferSources after 58 s of streamed playback — one overlapping source per append):
+   index-based sealed-chunk scheduling (whole 1 s chunks, scheduled exactly once, in
+   order; growing tail chunks are never scheduled), self-removing sources, end-detect
+   re-armed on the newest source, retention respects the playing chunk. Sources now
+   ~2-3 during loop-on streaming, ~N-pre-scheduled (correct absolute times) for finite.
+   START_LEAD 0.8 → 1.05 s (past the first chunk seal so the first source starts at
+   its scheduled time).
+8. Visual audit updated for session-7 UI (state.lib introspection, empty-state
+   playhead-parked-at-0 expectation, zoom phase added: zoomed draw + zoomFit restore).
+
+SUITES AT HEAD 55b8ac4: e2e ALL PASS (30 checks) · visual_audit 22/22 · rapid-next
+(= e2e) PASS · compare --extra 6/6 · compare --all 40/40 · stress 40/40 · modernEngine
+· midi 4450 · sf2 · flac 491 · mp3 48 · driverCheck.
+
+REMAINING: agents B (app) / C (tests) audits (below), stress re-run, VLM screenshot
+review, then close the session.
