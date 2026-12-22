@@ -150,11 +150,19 @@ export class StreamPlayer {
     return true;
   }
 
+  /** Full reset: stop sources AND drop the stream. The player holds exactly
+   *  one render; switching tracks / re-rendering MUST start from an empty
+   *  stream (stop() alone used to keep the old chunks, so the next track's
+   *  append() concatenated onto the previous song — caught by E2E F2:
+   *  T rendered to 207 s == C 110.8 s + T 96.2 s). */
   stop() {
     this._stopSources();
     this.playing = false;
     this._pausePos = 0;
     this._scheduledUntil = 0;
+    this.chunks = [];
+    this.totalFrames = 0;
+    this.complete = false;
   }
 
   setVolume(v) { this.masterGain.gain.value = Math.max(0, Math.min(1, v)); }

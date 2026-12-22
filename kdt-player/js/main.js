@@ -174,24 +174,32 @@ function renderPlaylist() {
     const row = document.createElement('div');
     row.className = trackRowClass(t);
     row.dataset.id = t.id;
-    row.draggable = true;
     const dur = t.duration ? fmtTime(t.duration) : '';
+    // The row itself must NOT be draggable: Chromium suppresses dblclick on
+    // draggable subtrees (the 2nd mousedown becomes a drag gesture), which
+    // made dblclick-to-rename impossible. Reordering uses the grip handle.
     row.innerHTML = `
+      <span class="grip" draggable="true" title="drag to reorder">⠿</span>
       <span class="tnum">${i + 1}</span>
       <span class="tname" title="${esc(t.name)}">${esc(t.name)}</span>
       <span class="eq"><i></i><i></i><i></i></span>
       <span class="tmeta">${dur}</span>
+      <button class="tren" title="rename">✎</button>
       <button class="tdel" title="remove">✕</button>`;
     row.addEventListener('click', (e) => {
       if (e.target.classList.contains('tdel')) { removeCurrentFromPlaylist(t.id); return; }
+      if (e.target.classList.contains('tren')) { startRename(row, t); return; }
       if (row.querySelector('.renaming')) return;         // inline rename in progress
+      if (t.id === state.currentId) { togglePlayPause(); return; }   // current row: toggle, no rebuild
       select(t.id);
       playFrom(0);
     });
 
     row.addEventListener('dragstart', (e) => {
-      if (e.dataTransfer.files && e.dataTransfer.files.length) return;
+      // only the grip initiates a reorder (files arriving on the row are adds)
+      if (!e.target.classList.contains('grip')) { e.preventDefault(); return; }
       e.dataTransfer.setData('text/plain', String(t.id));
+      e.dataTransfer.effectAllowed = 'move';
     });
     row.addEventListener('dragover', (e) => e.preventDefault());
     row.addEventListener('drop', (e) => {
@@ -213,6 +221,20 @@ function renderPlaylist() {
   });
 }
 
+// In-place active/playing class sync — used instead of renderPlaylist() for
+// pure state changes (select, play/pause, render completion). A full rebuild
+// between the two presses of a double-click suppresses Chromium's dblclick
+// dispatch (the renamed target node is detached), which is why dblclick-rename
+// never fired; state changes must NOT rebuild the list.
+function updateRowClasses() {
+  const playing = !!(state.player && state.player.playing);
+  document.querySelectorAll('#playlist .track').forEach(row => {
+    const isCur = row.dataset.id === state.currentId;
+    row.classList.toggle('active', isCur);
+    row.classList.toggle('playing', isCur && playing);
+  });
+}
+
 // dblclick-to-rename is DELEGATED (the row elements are rebuilt on every
 // renderPlaylist; a per-row listener dies with the node it was attached to)
 function wireRenameDelegate() {
@@ -221,7 +243,8 @@ function wireRenameDelegate() {
   el.__renameDelegate = true;
   el.addEventListener('dblclick', (e) => {
     const rowEl = e.target.closest ? e.target.closest('.track') : null;
-    if (!rowEl || (e.target.closest && e.target.closest('.tdel'))) return;
+    if (!rowEl) return;
+    if (e.target.closest && e.target.closest('.tdel,.tren,.grip')) return;
     if (rowEl.querySelector('.renaming')) return;
     const rec = state.lib.files.get(rowEl.dataset.id);
     if (rec) startRename(rowEl, rec);
@@ -286,7 +309,7 @@ function ensureAudio() {
       if (nextIndexAhead()) { next(true); return; }
       cancelRaf();
       updateTransport();
-      renderPlaylist();
+      updateRowClasses();
     };
     viz.attachAnalyser(state.player.analyser);
   }
@@ -347,7 +370,12 @@ function cacheGet(key) {
 }
 
 /** Per-step throttle for loop-ON streaming renders: keep ~1.5 s ahead of the
- *  playhead (and race to any pending seek beyond the frontier). */
+ *  playhead (and race to any pending seek beyond the frontier).
+ *  Semantics: the gate RELEASES the render when it is BEHIND the target
+ *  (frontier < need) and IDLES it while it is far enough AHEAD. The previous
+ *  polarity (`frontier >= need → return`) deadlocked at startup: frontier=0
+ *  could never reach need=1.5 s because the render itself was gated — the
+ *  E2E loop-on case H2 never started playing (proven live). */
 function makeGate(signal) {
   return async () => {
     for (;;) {
@@ -355,15 +383,11 @@ function makeGate(signal) {
       const p = state.player;
       if (!p) return;
       const frontier = p.totalFrames;
-      let need = 0;
-      if (state.pendingSeek != null && state.pendingSeek > frontier) {
-        need = state.pendingSeek + Math.round(0.3 * SAMPLE_RATE);
-      } else {
-        need = Math.round(p.positionSeconds * SAMPLE_RATE) + Math.round(1.5 * SAMPLE_RATE);
-      }
-      // proceed while the frontier is far enough ahead; idle otherwise
-      if (frontier >= need) return;
-      await new Promise(r => setTimeout(r, 120));
+      // a pending seek beyond the frontier: race there unthrottled
+      if (state.pendingSeek != null && state.pendingSeek > frontier) return;
+      const need = Math.round(p.positionSeconds * SAMPLE_RATE) + Math.round(1.5 * SAMPLE_RATE);
+      if (frontier < need) return;         // behind the playhead target → render on
+      await new Promise(r => setTimeout(r, 120));   // ahead → idle
     }
   };
 }
@@ -485,7 +509,7 @@ async function playFrom(sec) {
         setRowStatus(trackId, '∞');
       }
       if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
-      renderPlaylist();
+      updateRowClasses();
       return rendered;
     }, e => {
       if (state._render && state._render.promise === promise) state._render = null;
@@ -533,7 +557,7 @@ function applyAfterPlay(rendered, sec) {
   $('#seek').max = 1000;
   setStatus('ready');
   updateTransport();
-  renderPlaylist();
+  updateRowClasses();
   startRaf();
 }
 
@@ -562,7 +586,7 @@ function stopPlayback() {
   setStatus('ready');
   cancelRaf();
   updateTransport();
-  renderPlaylist();
+  updateRowClasses();
 }
 
 // ---------------------------------------------------------------- next/prev
@@ -618,7 +642,7 @@ function select(id) {
   $('#trackTitle').textContent = t.name;
   $('#trackMeta').textContent = t.kind === 'ambient' ? 'ambient' : '';
   buildLayerPanel();
-  renderPlaylist();
+  updateRowClasses();
   updateTransport();
 }
 
@@ -642,13 +666,13 @@ function togglePlayPause() {
     state.player.pause();
     cancelRaf();
     updateTransport();
-    renderPlaylist();
+    updateRowClasses();
     return;
   }
   if (state.player && state.player.totalFrames > 0) {
     state.player.play();          // resume from the paused position
     updateTransport();
-    renderPlaylist();
+    updateRowClasses();
     startRaf();
     return;
   }
@@ -800,7 +824,7 @@ async function playFromPaused(pos) {
     updateAfterPausedLoad(null);
     if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
     setRowStatus(t.id, state.loop ? '∞' : fmtTime(t.duration || 0));
-    renderPlaylist();
+    updateRowClasses();
   } catch (e) {
     if (e && e.message === 'render cancelled') return;
     console.error(e);
@@ -813,7 +837,7 @@ function updateAfterPausedLoad(rendered) {
   $('#seek').max = 1000;
   setStatus('ready');
   updateTransport();
-  renderPlaylist();
+  updateRowClasses();
   viz.render(state.player.positionSeconds);
 }
 
@@ -1010,24 +1034,28 @@ async function init() {
   });
 
   // playlists
+  function switchPlaylist(id) {
+    if (!state.lib.playlists.some(p => p.id === id)) return;
+    state.lib.setMeta('currentPlaylistId', id);
+    state.lib.persistMeta();
+    if (state.player) state.player.stop();
+    state.gen++;
+    cancelInFlightRender();
+    state.currentId = null;
+    const items = currentPlaylist().items;
+    if (items.length) select(items[0]); else clearNowPlaying();
+    renderPlaylistBar();
+    renderPlaylist();
+  }
   $('#plSelect').addEventListener('change', (e) => {
-    const id = e.target.value;
-    if (state.lib.playlists.some(p => p.id === id)) {
-      state.lib.setMeta('currentPlaylistId', id);
-      state.lib.persistMeta();
-      if (state.player) state.player.stop();
-      state.gen++;
-      cancelInFlightRender();
-      state.currentId = null;
-      const items = currentPlaylist().items;
-      if (items.length) select(items[0]); else clearNowPlaying();
-      renderPlaylistBar();
-      renderPlaylist();
-    }
+    switchPlaylist(e.target.value);
   });
   $('#plAdd').addEventListener('click', async () => {
-    await state.lib.createPlaylist(`Playlist ${state.lib.playlists.length + 1}`);
-    renderPlaylistBar();
+    const pl = await state.lib.createPlaylist(`Playlist ${state.lib.playlists.length + 1}`);
+    // creating a playlist SWITCHES to it (otherwise the very next rename/
+    // delete acts on the previous playlist — E2E K caught rename hitting
+    // 'Playlist 1' instead of the just-created 'Playlist 2')
+    switchPlaylist(pl.id);
   });
   $('#plRename').addEventListener('click', () => {
     const cur = currentPlaylist();

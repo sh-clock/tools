@@ -143,13 +143,32 @@ h1 span { color: var(--primary); }
 .track.active { background: var(--secondary-container); color: var(--on-secondary-container); }
 .track.active:hover { background: var(--secondary-container); }
 .tnum { font-family: var(--mono); font-size: 11px; opacity: .7; width: 20px; text-align: right; flex: none; }
+.grip {
+  flex: none; cursor: grab; opacity: 0; user-select: none;
+  font-size: 13px; padding: 4px 2px; border-radius: 6px; color: inherit;
+}
+.track:hover .grip, .track.active .grip { opacity: .45; }
+.grip:hover { opacity: .9; }
+.grip:active { cursor: grabbing; }
+.tren {
+  background: none; border: none; color: inherit; opacity: 0; cursor: pointer;
+  font-size: 13px; padding: 4px 6px; border-radius: 8px; flex: none;
+}
+.track:hover .tren, .track.active .tren { opacity: .5; }
+.tren:hover { opacity: 1; background: rgba(236, 225, 212, .12); }
 .tname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .tmeta { font-family: var(--mono); font-size: 11px; opacity: .75; flex: none; }
 .tdel {
-  background: none; border: none; color: inherit; opacity: .5; cursor: pointer;
+  background: none; border: none; color: inherit; opacity: 0; cursor: pointer;
   font-size: 13px; padding: 4px 6px; border-radius: 8px; flex: none;
 }
+.track:hover .tdel, .track.active .tdel { opacity: .5; }
 .tdel:hover { opacity: 1; color: var(--error); background: rgba(255, 180, 171, .12); }
+.renaming {
+  flex: 1; min-width: 0; font: inherit; font-weight: 500; color: inherit;
+  background: rgba(0, 0, 0, .25); border: 1px solid var(--primary);
+  border-radius: 6px; padding: 2px 6px; outline: none;
+}
 /* playing indicator (animated bars) */
 .eq { display: none; align-items: flex-end; gap: 2px; height: 14px; flex: none; }
 .track.playing .eq { display: inline-flex; }

@@ -37,6 +37,7 @@ Env: KDT_POC_DIR    (default /home/z/my-project/PoC/input/SND)  B2/C/T pairs
      KDT_UPLOAD_DIR (default /home/z/my-project/upload)         MAP302.VAB
 """
 import base64
+import json
 import functools
 import http.server
 import os
@@ -122,6 +123,10 @@ def main():
         page = browser.new_page()
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.on('console', lambda m: console_errors.append(m.text) if m.type == 'error' else None)
+        # demo files via add_init_script: re-installed on EVERY navigation, so
+        # reload_fresh_db()/reload_keep_db() cannot wipe them (the old one-shot
+        # page.evaluate died on the first reload and every drop after it threw)
+        page.add_init_script(f"window.__demoFiles = {json.dumps(demo)};")
         page.goto(url)
         try:
             page.wait_for_function("() => window.__state && window.__state.lib", timeout=20000)
@@ -134,9 +139,8 @@ def main():
                 httpd.shutdown()
             sys.exit(1)
 
-        # demo files into the page (no server-side fixtures needed)
-        page.evaluate("(d) => { window.__demoFiles = d; }", demo)
-
+        # demo files into the page — no server-side fixtures needed (injected
+        # via add_init_script above; the evaluate here is only a no-op keepalive)
         def ev(expr):
             return page.evaluate(expr)
 
@@ -172,8 +176,9 @@ def main():
             }""", files)
 
         def click_row(n):
-            page.evaluate(f"""() => document.querySelector('#playlist .track:nth-of-type({n})')
-                .dispatchEvent(new MouseEvent('click', {{bubbles:true}}))""")
+            # TRUSTED click (CDP input): unlocks the AudioContext in headless
+            # Chrome; synthetic dispatchEvent clicks do not.
+            page.click(f'#playlist .track:nth-of-type({n})')
 
         def st(expr):
             return page.evaluate(expr)
@@ -249,28 +254,42 @@ def main():
               f"{ev('() => window.__state.player.positionSeconds.toFixed(2)')}")
 
         # ------------------------------------------------------------ D+E
-        # rename via the inline dblclick editor (B2 is cached now — the only
-        # path where the editor is not instantly destroyed by the playback
-        # rebuild; see WORKLOG session-7 audit finding on startRename)
-        page.evaluate("""() => document.querySelector('#playlist .track:nth-of-type(1)')
-            .dispatchEvent(new MouseEvent('click', {bubbles:true}))""")
-        page.evaluate("""() => document.querySelector('#playlist .track:nth-of-type(1)')
-            .dispatchEvent(new MouseEvent('click', {bubbles:true}))""")
-        page.evaluate("""() => document.querySelector('#playlist .track:nth-of-type(1)')
-            .dispatchEvent(new MouseEvent('dblclick', {bubbles:true}))""")
+        # rename path 1: TRUSTED dblclick on the name (works now that state
+        # changes never rebuild the row — a rebuild between the two presses
+        # suppresses Chromium's dblclick dispatch; see updateRowClasses)
+        page.dblclick('#playlist .track:nth-of-type(1) .tname')
         ok_input = ev("() => !!document.querySelector('#playlist input.renaming')")
-        page.evaluate("""() => {
-            const i = document.querySelector('#playlist input.renaming');
-            if (i) { i.focus(); i.value = 'Beta Two'; }
-        }""")
-        page.evaluate("""() => {
-            const i = document.querySelector('#playlist input.renaming');
-            if (i) i.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
-        }""")
+        page.fill('#playlist input.renaming', 'Beta Two')
+        page.press('#playlist input.renaming', 'Enter')
         time.sleep(0.8)
         renamed = ev("() => window.__state.lib.files.get(window.__state.currentId).name")
         check(ok_input and renamed == 'Beta Two', 'D1: dblclick rename commits',
               f'input={ok_input} name={renamed!r}')
+        # rename path 2: the ✎ button (discoverable alternative)
+        page.click('#playlist .track:nth-of-type(1) .tren')
+        ok_input2 = ev("() => !!document.querySelector('#playlist input.renaming')")
+        page.fill('#playlist input.renaming', 'B2 Renamed')
+        page.press('#playlist input.renaming', 'Enter')
+        time.sleep(0.8)
+        renamed2 = ev("() => window.__state.lib.files.get(window.__state.currentId).name")
+        check(ok_input2 and renamed2 == 'B2 Renamed', 'D2: ✎-button rename commits',
+              f'input={ok_input2} name={renamed2!r}')
+        # rename cancel: Escape leaves the name untouched
+        page.dblclick('#playlist .track:nth-of-type(1) .tname')
+        page.press('#playlist input.renaming', 'Escape')
+        time.sleep(0.3)
+        still = ev("() => window.__state.lib.files.get(window.__state.currentId).name")
+        check(still == 'B2 Renamed' and not ev("() => !!document.querySelector('#playlist input.renaming')"),
+              'D3: Escape cancels the rename', f'name={still!r}')
+        # reorder via the GRIP (draggable rows suppressed dblclick; the grip is
+        # the drag source now) — drag row 1 (B2 Renamed) onto row 3 (T)
+        before = track_names()
+        page.drag_and_drop('#playlist .track:nth-of-type(1) .grip',
+                           '#playlist .track:nth-of-type(3)', target_position={'x': 40, 'y': 8})
+        time.sleep(0.6)
+        after = track_names()
+        check(before[0] == 'B2 Renamed' and after == [before[1], before[2], before[0]],
+              'D4: grip drag reorders the playlist', f'{before} -> {after}')
         # reload -> IndexedDB restore
         reload_keep_db()
         after = ev("""() => ({
@@ -279,15 +298,16 @@ def main():
             sel: window.__state.lib.files.get(window.__state.currentId).name,
             title: document.querySelector('#trackTitle').textContent,
             pls: window.__state.lib.playlists.length})""")
-        check(after['names'] == ['Beta Two', 'C', 'T'],
-              'E1: IndexedDB restore — tracks + renamed name persist', str(after['names']))
-        check(after['sel'] == 'Beta Two' and after['title'] == 'Beta Two',
+        check(after['names'] == ['C', 'T', 'B2 Renamed'],
+              'E1: IndexedDB restore — tracks + renamed name + reorder persist', str(after['names']))
+        check(after['sel'] == 'B2 Renamed' and after['title'] == 'B2 Renamed',
               'E2: last selection restored', f"sel={after['sel']!r} title={after['title']!r}")
 
         # ------------------------------------------------------------ F
-        # fresh player after the reload: C plays clean; next() to T must RESET
-        # the player (no concatenation) and the natural end must auto-advance
-        click_row(2)
+        # fresh player after the reload: C plays clean; next() must RESET the
+        # player (no concatenation) and the natural end must auto-advance.
+        # Playlist order after D4's reorder: [C, T, B2 Renamed] — row 1 = C.
+        click_row(1)
         wait_complete()
         dur_c = ev("() => window.__state.player.duration")
         check(abs(dur_c - GOLDEN['C']) < 0.5, 'F1: C render == golden duration',
@@ -300,21 +320,30 @@ def main():
               'F2: next() to UNCACHED track plays the NEW track (player reset)',
               f'track={track_t} duration={dur_t:.2f}s (want ~{GOLDEN["T"]:.2f}s; '
               f'{dur_c + GOLDEN["T"]:.1f}s == concatenation = bug)')
-        # natural end auto-advance
+        # click on the CURRENT row toggles pause (no rebuild, no restart)
+        pos_a = ev("() => window.__state.player.positionSeconds")
+        click_row(2)
+        page.wait_for_function("() => !window.__state.player.playing", timeout=10000)
+        click_row(2)
+        page.wait_for_function("() => window.__state.player.playing", timeout=10000)
+        pos_b = ev("() => window.__state.player.positionSeconds")
+        check(pos_b >= pos_a - 0.1, 'F2b: clicking the current row toggles play/pause',
+              f'pos {pos_a:.2f} -> {pos_b:.2f} (restart-to-0 = bug)')
+        # natural end auto-advance: seek near the end and wait for the
+        # selection to move to the NEXT track (polling playing==false is racy —
+        # the pause window during the next track's render lead is ~300 ms)
+        cur0 = ev("() => window.__state.currentId")
         page.evaluate("() => window.__state.player.seek(window.__state.player.duration - 1.5)")
         if not ev("() => window.__state.player.playing"):
             page.click('#btnPlay')
-        ended = None
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            s = ev("() => ({playing: window.__state.player.playing,"
-                   " pos: window.__state.player.positionSeconds,"
-                   " dur: window.__state.player.duration})")
-            if not s['playing'] and s['pos'] >= s['dur'] - 0.1:
-                ended = s
-                break
-            time.sleep(0.4)
-        check(ended is not None, 'F3: natural end fires (auto-advance)', str(ended))
+        try:
+            page.wait_for_function(f"() => window.__state.currentId !== {json.dumps(cur0)}",
+                                   timeout=15000)
+            page.wait_for_function("() => window.__state.player.playing", timeout=30000)
+            adv = ev("() => window.__state.lib.files.get(window.__state.currentId).name")
+            check(True, 'F3: natural end auto-advances', f'advanced to {adv!r}')
+        except Exception as e:
+            check(False, 'F3: natural end auto-advances', str(e)[:120])
 
         # ------------------------------------------------------------ G
         for _ in range(5):
@@ -428,15 +457,22 @@ def main():
         page.click('#plAdd')
         time.sleep(0.5)
         pls = ev("() => window.__state.lib.playlists.map(p => p.name)")
-        check(len(pls) == n_pl + 1 and pls[-1] == f'Playlist {n_pl + 1}',
-              'K1: create playlist', str(pls))
-        # rename via prompt() — handled through the dialog event
+        sel_txt = ev("() => document.querySelector('#plSelect').selectedOptions[0].textContent")
+        check(len(pls) == n_pl + 1 and pls[-1] == f'Playlist {n_pl + 1}' and sel_txt == pls[-1],
+              'K1: create playlist AND switch to it', f'{pls} selected={sel_txt!r}')
+        # rename via prompt() — handled through the dialog event (renames the
+        # CURRENT playlist = the just-created one)
         page.once('dialog', lambda d: d.accept('My List'))
         page.click('#plRename')
         time.sleep(0.6)
         sel_txt = ev("() => document.querySelector('#plSelect').selectedOptions[0].textContent")
         check(sel_txt == 'My List', 'K2: rename playlist via prompt()', f'selected={sel_txt!r}')
-        # switch to Playlist 1 (has the tracks), verify intact + playback stopped
+        # give My List its own file record (drop MAP302 again while it is current)
+        drop(['MAP302.VAB'])
+        time.sleep(0.5)
+        my_list_n = ev("() => window.__state.lib.currentPlaylist().items.length")
+        check(my_list_n == 1, 'K2b: drop into the current playlist', f'n={my_list_n}')
+        # switch to Playlist 1 (has the original tracks), verify intact + stopped
         page.select_option('#plSelect', label='Playlist 1')
         time.sleep(0.5)
         k1 = ev("() => ({n: window.__state.lib.currentPlaylist().items.length,"
