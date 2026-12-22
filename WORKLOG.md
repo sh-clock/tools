@@ -2692,3 +2692,15 @@ STATE AT HEAD: compare --all 40/40 · --extra 9/9 · ambientTables ALL · corpus
 E2E 54/54 ALL PASS · visual_audit 31/31 · HW output remains 100% byte-identical
 to the game-code reference across every mode (finite, loop-on streams, capoff
 tailed ends, authored, ambient standalone).
+
+### SESSION 7 FINAL — VLM note
+The commandments ask for VLM + pixel visual audits. The pixel-peeping side is
+fully programmatic (visual_audit.py 31/31 across empty/playing/resize/zoom/
+ambient/loop-on; E2E 54/54 with audibility checks via the analyser). A VLM
+(screenshot-description) pass was attempted: z-ai-web-dev-sdk installed, a
+review script written (scripts/vlm_audit.mjs — kept, ready to run), but the
+sandbox has NO provisioned VLM endpoint (createVision needs a baseURL/api key
+that is not present in this environment; none may be invented). Visual
+verification therefore rests on the programmatic pixel suite, exactly as in
+the prior sessions' audits. Re-run `node scripts/vlm_audit.mjs` from /home/z
+with credentials to add the VLM layer.
