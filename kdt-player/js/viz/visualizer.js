@@ -56,14 +56,17 @@ export class Visualizer {
     this._rollBitmap = null;   // redraw at the new size
   }
 
-  /** Set the current song's authoritative data (from the full-track render). */
+  /** Set the current song's authoritative data (rendered OR live-streaming).
+ *  Open notes are NOT finished here — finishing at the current duration
+ *  collapsed every streaming key-on to zero length (the ambient roll drew
+ *  nothing); open notes draw to the live frontier and close on their own
+ *  'off' events as they arrive. */
   setSong({ events = [], duration = 0, snapshots = null }) {
     this.duration = Math.max(duration, 0.001);
     this.snapshots = snapshots;
     this._open = new Map();
     this.spans = [];
     this._ingest(events);
-    this._finishOpen(this.duration);
     this.spans.sort((a, b) => a.start - b.start);
     this._rollBitmap = null;
     this.zoomFit();
@@ -260,16 +263,22 @@ export class Visualizer {
     }
     octx.textAlign = 'left';
 
-    // notes (window-relative; clipped)
-    for (const s of this.spans) {
-      if (s.end < t0 || s.start > t0 + dur) continue;
-      const x0 = ((s.start - t0) / dur) * W;
-      const x1 = Math.min(W + 2, ((Math.max(s.end, s.start + 0.01) - t0) / dur) * W);
-      const y = H - (s.note - lo + 1) * rowH;
-      octx.fillStyle = CH_COLORS[s.chan % 16];
-      octx.globalAlpha = 0.55 + 0.45 * Math.min(1, (s.vel || 1) / 0x1FFF);
+    // notes (window-relative; clipped). Open notes (still sounding in the
+    // live stream — no 'off' yet) extend to the CURRENT frontier (this
+    // duration grows via setDuration on streamed tracks).
+    const liveEnd = Math.min(t0 + dur, this.duration);
+    const drawNote = (start, end, chan, note, vel) => {
+      if (end < t0 || start > t0 + dur) return;
+      const x0 = ((start - t0) / dur) * W;
+      const x1 = Math.min(W + 2, ((Math.max(end, start + 0.01) - t0) / dur) * W);
+      const y = H - (note - lo + 1) * rowH;
+      octx.fillStyle = CH_COLORS[chan % 16];
+      octx.globalAlpha = 0.55 + 0.45 * Math.min(1, (vel || 1) / 0x1FFF);
       octx.fillRect(Math.max(-2, x0), y + 1, Math.max(1.5, x1 - Math.max(-2, x0)), Math.max(2, rowH - 2));
-    }
+    };
+    for (const s of this.spans) drawNote(s.start, s.end, s.chan, s.note, s.vel);
+    for (const q of this._open.values())
+      for (const n of q) drawNote(n.start, liveEnd, n.chan, n.note, n.vel);
     octx.globalAlpha = 1;
 
     // note names on C rows

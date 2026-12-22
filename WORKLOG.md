@@ -2603,3 +2603,92 @@ F. Viz: zoomable piano roll (wheel/pinch, playhead-anchored window, no audio
 G. Description cleanup: remove verbose subtitles/tooltips.
 H. Audit loop: 3+ parallel agents, WORKLOG coordination, stress corpus, visual
    pixel audits, E2E suite updates, consistent pushes.
+
+### SESSION 7 FINAL (third continuation, 2026-12-23) — agent B in-line + closing
+Context: the Task transport failed repeatedly again ("context deadline exceeded",
+same as the prior continuation). Agent B's scope (app/player/library/viz) was
+audited IN-LINE by the main agent with full reads of every file (player.js 285,
+library.js 281+, visualizer.js 371, main.js 1183 — all read end-to-end).
+
+AUDIT FINDINGS (agent B scope, in-line) — all fixed this session:
+- B5 · MINOR · main.js — state.rendering stayed true for the WHOLE of a loop-on
+  stream (until the 480 s cap): the transport button showed '…' and the status
+  'rendering Ns' for minutes while audio played. Fixed: cleared once playback
+  begins after the lead (the stream render continues in the background).
+  H2's old `rendering` assertion replaced with a two-sample frontier-advancing
+  check (f2 > f1 + 0.3 s).
+- B20 · MINOR · main.js — streamed finite renders were cached WITHOUT pinning:
+  the LRU could evict the just-cached current render (it was not
+  state.pinnedRendered), forcing a full re-render on replay. Fixed: pin before
+  cachePut.
+- B4 · MINOR · main.js — an active pendingSeek (a seek still waiting for the
+  frontier) was LOST on any settings re-render (replaced by the stale
+  pre-seek position). Fixed: pendingSeek is the position intent in
+  rerenderIfLoaded; cleared into pendingRestore.
+- B-REGRESSION · MAJOR · library.js — the 'need a .KDT + .VAB pair' reject was
+  DEAD CODE: the guard `!kdtBytes && !amb` can never fire for KDT items
+  (_read always returns bytes), so lone VALID .KDT drops became tracks with a
+  null VAB that throw on play (SdVabOpenHeadSticky dereferences null). Fixed:
+  `it.kdt && !it.vab` rejects up-front; E2E R2 covers it (lone KDT, garbage,
+  unknown lone VAB).
+- B-VIZ · MAJOR · visualizer.js — streaming setSong ran _finishOpen at the
+  CURRENT duration (≈0 at stream start): every live key-on collapsed to a
+  zero-length span. The ambient roll drew NOTHING (pixel audit: 0/10 note
+  columns before the fix). Fixed: open notes are no longer finished at setSong;
+  they draw to the live frontier (min(t0+span, duration)) and close on their
+  own 'off' events. Ambient roll now draws; loop-on live counts include _open.
+
+HARNESS (game-code reference) extensions:
+- --capoff modes (KDT + ambient) added; run_kdt_finite/run_ambient tails
+  restructured into SEPARATE loops (the old inline block counted the key-off
+  step as tail step 1 — when that step was itself silent the 15-silence break
+  fired one step early vs the JS; A12 off-by-one, EXPOSED by the new authored
+  golden). New goldens: B2_full_authored 82.433 s (set 3, authored),
+  B2_capoff 21.100 s, MAP302_capoff 19.933 s. compare --extra: 9/9
+  byte-identical, with beyond-cap non-silence asserts on the capoff jobs.
+- A STALE PRE-SESSION-7 kdt_ref BINARY had been committed by the sandbox
+  rollback (the regen script silently used it); rebuilt from main.c and
+  re-verified: the regenerated capoff goldens are byte-identical (cmp) to the
+  committed ones, and --extra 9/9 + --all 40/40 pass on the rebuilt binary.
+
+TEST SUITES (agent C leftovers closed):
+- C14: compare --extra derives the ambient depth via lookupAmbient with a loud
+  assert (=== 60) + NEW ambientTables.test.mjs (37 rows vs the decomp inc file,
+  all depths, task numbering, BASE/Weapon exclusions, lookup case-insensitivity).
+- C7 coverage (each previously verified working by agent C's probes):
+  E2E N (mode switch mid-playback: position + audio preserved both ways),
+  O (volume slider audibility + persistence), D2b (rename keeps the layer
+  mapping via the ORIGINAL stem), Q (browser #btnExport downloads byte-identical
+  to the C goldens — B2, MAP302 ambient, and while loop ON), R (.VH/.VB split
+  banks → one track rendering to the authored golden; lone-KDT/garbage/unknown-
+  VAB rejects with one toast), S (repeat cycle, next/prev wrap, shuffle
+  advance). drop() now waits on the playlist count (C12b) + an IDB-commit
+  grace before reloads (volume writes racing page navigation).
+- C10: known-note window-mapping check (quantile sampling — 5 spans across the
+  window, >=3 must have ink at their expected x; isolation-based attribution
+  is impossible in dense passages). C15: visual_audit renamed to the canonical
+  suite, + ambient phase (roll/voices/spectrum/layer-panel-hidden) and loop-on
+  phase (live spans+open growth on a KDT track); upload-demo symlink in
+  try/finally. Pixel audit: 31/31. E2E: 54 checks ALL PASS.
+
+DOC CORRECTIONS (agent D leftovers):
+- D2: "ALL 36 AMBIENT_FILES entries" — it is 37 entries (COATION, FIRST + tasks
+  170-204); 36 is the g_Sd_ReverbDepths length. (The session-7 log text stands
+  corrected by this note.)
+- D3: the stale citation "readtrack2 sets [mf_loop_point_4] at 1131/1154" —
+  no loop code exists there; the snapshot lives in chanmessage (smf_mid.c:445)
+  and midi_smf_main (937-944). Substance was correct; citation wrong.
+- D4: "song N uses layer row N-1" holds only for bgmIdx 2..14; the implemented
+  rule (set == alphabetical song position via g_BgmChannelSetTask, H→14,
+  H2→15, UFO→32) is the correct one.
+- D-doc (user-facing): README "Scope & accuracy notes" — XA audio (voice lines,
+  cutscenes/movies, ending-credits songs) is CD-streamed and absent from
+  KDT/VAB files (nothing to synthesize); ambient tracks are all-tones previews
+  (in-game rooms script individual SFX from the same bank). README features/
+  layout/testing sections refreshed for the session-7 architecture.
+
+STATE AT HEAD: compare --all 40/40 · --extra 9/9 · ambientTables ALL · corpus
+40/40 · modernEngine ALL · midi 4450 · sf2 ALL · flac 491 · mp3 48 ·
+E2E 54/54 ALL PASS · visual_audit 31/31 · HW output remains 100% byte-identical
+to the game-code reference across every mode (finite, loop-on streams, capoff
+tailed ends, authored, ambient standalone).
