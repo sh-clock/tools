@@ -449,6 +449,48 @@ def main():
         except Exception as e:
             check(False, 'H4: loop OFF returns to the finite render', str(e)[:120])
 
+        # ------------------------------------------------------------ H5
+        # paused re-render must NOT concatenate onto the old stream: play
+        # loop-on, PAUSE, toggle loop OFF -> playFromPaused resets the player
+        # and restores the paused position (pre-fix: 146 s of audio on an 83 s
+        # track, restore landing at the wrong audio — found by the slider
+        # semantics probe, session 8)
+        reload_fresh_db()
+        drop(['B2.KDT', 'B2.VAB'])
+        page.click('#btnLoop')
+        page.evaluate("() => document.activeElement && document.activeElement.blur()")
+        click_row(1)
+        page.wait_for_function("() => window.__state.player.playing", timeout=20000)
+        page.wait_for_function("() => window.__state.player.positionSeconds > 5", timeout=20000)
+        page.click('#btnPlay')                     # pause
+        page.wait_for_function("() => !window.__state.player.playing", timeout=5000)
+        pos_paused = ev("() => window.__state.player.positionSeconds")
+        page.click('#btnLoop')                     # loop OFF while paused
+        try:
+            page.wait_for_function(
+                "() => !window.__state.rendering && !window.__state.player.playing"
+                " && window.__state.player.complete", timeout=180000)
+            st5 = ev("""() => ({dur: window.__state.player.duration,
+                                pos: window.__state.player.positionSeconds,
+                                playing: window.__state.player.playing})""")
+            check(abs(st5['dur'] - GOLDEN['B2']) < 0.5 and not st5['playing']
+                  and abs(st5['pos'] - pos_paused) < 3.0,
+                  'H5: paused loop-off re-render resets the stream + restores pos',
+                  f"paused@{pos_paused:.1f}s -> dur {st5['dur']:.1f}s pos {st5['pos']:.1f}s playing={st5['playing']}")
+        except Exception as e:
+            check(False, 'H5: paused loop-off re-render resets the stream + restores pos',
+                  f'err={str(e)[:100]}')
+        # resume works from the restored position
+        page.click('#btnPlay')
+        try:
+            page.wait_for_function("() => window.__state.player.playing", timeout=10000)
+            pos_r = ev("() => window.__state.player.positionSeconds")
+            check(pos_r > pos_paused - 1.0, 'H5b: resume after paused re-render plays from the restored pos',
+                  f'pos {pos_r:.1f}s (paused at {pos_paused:.1f}s)')
+        except Exception as e:
+            check(False, 'H5b: resume after paused re-render plays from the restored pos',
+                  f'err={str(e)[:100]}')
+
         # ------------------------------------------------------------ I
         reload_fresh_db()                      # fresh player for the ambient case
         drop(['MAP302.VAB'])
@@ -572,22 +614,31 @@ def main():
         page.wait_for_function("() => window.__state.player.playing", timeout=20000)
         page.wait_for_function("() => window.__state.player.positionSeconds > 2", timeout=15000)
         pos0 = ev("() => window.__state.player.positionSeconds")
+        # phase 1 — RAPID presses (no sleeps): the position freezes at the
+        # frontier while the render races, so pendingSeek stays set across
+        # presses (observable) and playback resumes at the raced target
         saw_pending = False
-        for _ in range(6):
+        for _ in range(14):
             page.keyboard.press('ArrowRight')
             saw_pending = saw_pending or ev("() => window.__state.pendingSeek != null")
-            time.sleep(0.1)
+        page.wait_for_function(
+            "() => window.__state.pendingSeek == null && window.__state.player.playing",
+            timeout=30000)
+        pos1 = ev("() => window.__state.player.positionSeconds")
+        # phase 2 — SPACED presses: each +5 s lands (instant within the
+        # frontier), walking far beyond the 30 s horizon
+        for _ in range(12):
+            page.keyboard.press('ArrowRight')
+            time.sleep(0.35)
         try:
             page.wait_for_function(
                 "() => window.__state.pendingSeek == null && window.__state.player.playing",
                 timeout=30000)
-            pos1 = ev("() => window.__state.player.positionSeconds")
-            # stacked rapid seeks overwrite pendingSeek (t = pos+5 at each
-            # press), so the final landing point is pos0+5..pos0+30 — require a
-            # jump well beyond the gate's 1.5 s window
-            check(saw_pending and pos1 > pos0 + 8,
+            pos2 = ev("() => window.__state.player.positionSeconds")
+            # phase 1 lands one horizon out (~+30 s); phase 2 walks ~+60 more
+            check(saw_pending and pos1 > pos0 + 25 and pos2 > pos1 + 45,
                   'C5: seek beyond frontier buffers then resumes at the target',
-                  f'sawPending={saw_pending} pos {pos0:.1f} -> {pos1:.1f}')
+                  f'sawPending={saw_pending} pos {pos0:.1f} -> {pos1:.1f} -> {pos2:.1f}')
         except Exception as e:
             check(False, 'C5: seek beyond frontier buffers then resumes at the target',
                   f'sawPending={saw_pending} err={str(e)[:80]}')

@@ -34,7 +34,8 @@ pairs share a name: `C.KDT` + `C.VAB`).
   driver, float32 synthesis, no console effects)
 - **Fast playback**: starts after ~1 s of lead while the deterministic render
   continues in the background; **seek is instant** anywhere already rendered,
-  and races ahead of the frontier beyond it; completed renders are cached
+  and races ahead of the frontier beyond it (on live loop streams the slider
+  reaches ~30 s past the playhead); completed renders are cached
   (multi-key LRU)
 - **Loop (∞)**: the driver never stops — it streams exactly as the game does,
   ended gracefully (key-off + release tail) only at the 480 s cap

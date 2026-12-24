@@ -7,8 +7,9 @@
 //     the render continues to completion in the background; completed renders
 //     are cached (multi-key LRU by mode|authored|layers|loop|track).
 //   - loop ON: the render never stops the driver — it streams indefinitely,
-//     throttled to stay ~1.5 s ahead of the playhead (exact game behavior;
-//     WORKLOG finding F1). A retention window bounds memory.
+//     kept ~30 s ahead of the playhead (exact game behavior; WORKLOG finding
+//     F1). A retention window bounds memory; the seek slider spans up to the
+//     horizon and a target beyond the rendered frontier races the render.
 // Seek works anywhere already rendered (instant); beyond the frontier the
 // render races ahead and the seek applies when it arrives.
 
@@ -31,6 +32,12 @@ const SAMPLE_RATE = 44100;
 const START_LEAD = 1.05;        // seconds of lead before playback starts (must
                                 // exceed the 1 s chunk seal so the first source
                                 // starts at its scheduled time, not "now")
+const STREAM_HORIZON = 30;      // streaming (loop-on) renders stay this far
+                                // ahead of the playhead; the seek slider's
+                                // right edge reaches this far beyond the
+                                // playhead while a stream is still rendering
+                                // (a seek there races the render — video-buffer
+                                // style; ~26x realtime makes the wait short)
 const CACHE_MAX_BYTES = 192 * 1024 * 1024;
 
 const state = {
@@ -371,12 +378,12 @@ function cacheGet(key) {
   return null;
 }
 
-/** Per-step throttle for loop-ON streaming renders: keep ~1.5 s ahead of the
- *  playhead (and race to any pending seek beyond the frontier).
+/** Per-step throttle for loop-ON streaming renders: keep STREAM_HORIZON
+ *  ahead of the playhead (and race to any pending seek beyond the frontier).
  *  Semantics: the gate RELEASES the render when it is BEHIND the target
  *  (frontier < need) and IDLES it while it is far enough AHEAD. The previous
  *  polarity (`frontier >= need → return`) deadlocked at startup: frontier=0
- *  could never reach need=1.5 s because the render itself was gated — the
+ *  could never reach the target because the render itself was gated — the
  *  E2E loop-on case H2 never started playing (proven live). */
 function makeGate(signal) {
   return async () => {
@@ -387,11 +394,21 @@ function makeGate(signal) {
       const frontier = p.totalFrames;
       // a pending seek beyond the frontier: race there unthrottled
       if (state.pendingSeek != null && state.pendingSeek > frontier) return;
-      const need = Math.round(p.positionSeconds * SAMPLE_RATE) + Math.round(1.5 * SAMPLE_RATE);
+      const need = Math.round(p.positionSeconds * SAMPLE_RATE) + Math.round(STREAM_HORIZON * SAMPLE_RATE);
       if (frontier < need) return;         // behind the playhead target → render on
       await new Promise(r => setTimeout(r, 120));   // ahead → idle
     }
   };
+}
+
+/** The seek slider's span end. A completed render spans its full duration;
+ *  a still-streaming render extends STREAM_HORIZON beyond the playhead so the
+ *  slider reaches where the user wants to go — a target beyond the rendered
+ *  frontier becomes a pending seek the render races to (the input handler,
+ *  the raf knob writer and refreshPausedDisplay MUST share this mapping or
+ *  the knob fights the drag). */
+function seekSpanEnd(p) {
+  return p.complete ? p.duration : Math.max(p.duration, p.positionSeconds + STREAM_HORIZON);
 }
 
 /** The render entry for a track; returns the in-flight record. */
@@ -585,8 +602,11 @@ function applyAfterPlay(rendered, sec) {
 }
 
 function refreshPausedDisplay(pos) {
+  const p = state.player;
+  const floor = p ? p.seekFloorSeconds : 0;
+  const end = p ? seekSpanEnd(p) : Math.max(0.001, pos);
   $('#timeNow').textContent = fmtTime(pos);
-  $('#seek').value = Math.round(Math.min(1, pos / Math.max(0.001, state.player.duration)) * 1000);
+  $('#seek').value = Math.round(Math.min(1, Math.max(0, (pos - floor) / Math.max(0.001, end - floor))) * 1000);
   viz.render(pos);
 }
 
@@ -684,7 +704,10 @@ function updateTransport() {
 }
 
 function togglePlayPause() {
-  if (state.rendering && state.player && !state.player.totalFrames) return;
+  // blocked while a paused re-render has not yet restored its position: the
+  // player stream was reset (playFromPaused stop()) and _pausePos is 0, so a
+  // resume here would restart from 0 instead of the held position
+  if (state.rendering && (!state.player || !state.player.totalFrames || state.pendingRestore)) return;
   if (state.player && state.player.playing) {
     state.player.pause();
     cancelRaf();
@@ -710,13 +733,18 @@ function startRaf() {
     const p = state.player;
     if (!p || !p.totalFrames) return;
     const pos = p.positionSeconds;
-    $('#timeNow').textContent = fmtTime(pos);
+    // while a seek waits for the frontier, display the TARGET (the user's
+    // intent) — the knob and clock must not snap back to the stale position
+    // (the audio continues at the old spot until the frontier arrives)
+    const disp = state.pendingSeek != null ? state.pendingSeek / SAMPLE_RATE : pos;
+    $('#timeNow').textContent = fmtTime(disp);
     if (!state.seeking && p.duration > 0) {
       const floor = p.seekFloorSeconds;
-      $('#seek').value = Math.round(Math.min(1, Math.max(0, (pos - floor) / Math.max(0.001, p.duration - floor))) * 1000);
+      const end = seekSpanEnd(p);
+      $('#seek').value = Math.round(Math.min(1, Math.max(0, (disp - floor) / Math.max(0.001, end - floor))) * 1000);
       $('#timeTotal').textContent = p.complete ? fmtTime(p.duration) : '∞';
     }
-    viz.render(pos);
+    viz.render(disp);
     // trim viz data behind the retention window for streaming tracks
     if (!p.complete && pos - lastTrim > 30) {
       lastTrim = pos;
@@ -778,7 +806,11 @@ function buildLayerPanel() {
 
 /** Layer/authored/mode/loop changes re-render and restore the position. */
 function rerenderIfLoaded() {
-  if (!state.player || !state.player.totalFrames) return;
+  // proceed when a stream is loaded OR a paused re-render holds the position
+  // intent (the player stream is empty while that render races — without the
+  // pendingRestore clause a second settings change during the race was
+  // silently IGNORED)
+  if (!state.player || (!state.player.totalFrames && !state.pendingRestore)) return;
   const t = currentTrack();
   if (!t) return;
   const prior = state.pendingRestore;
@@ -817,6 +849,11 @@ async function playFromPaused(pos) {
       return;
     }
     const signal = { cancelled: false };
+    // the player MUST start empty for the fresh render — without the reset the
+    // new stream CONCATENATES onto the previous one (paused loop-off after a
+    // loop-on stream gave 146 s of audio on an 83 s track; the restore then
+    // landed at the wrong audio). playFrom already resets via stop().
+    if (state.player) state.player.stop();
     setStatus('rendering…');
     state.rendering = true;
     state.renderingGen = gen;
@@ -833,6 +870,9 @@ async function playFromPaused(pos) {
         state.player.append(chunk);
         liveObj.duration = total / SAMPLE_RATE;   // keep the roll window live
         viz.setDuration(liveObj.duration);
+        // a user drag during the race (pendingSeek/pendingRestore cleared by
+        // the drag handlers) is the NEWER position intent — the restore branch
+        // only fires while no drag has superseded it
         if (state.pendingRestore && total >= Math.round(state.pendingRestore.pos * SAMPLE_RATE)) {
           const pp = state.pendingRestore.pos;
           state.pendingRestore = null;
@@ -1049,17 +1089,32 @@ async function init() {
     if (!state.player || !state.player.totalFrames) return;
     const p = state.player;
     const floor = p.seekFloorSeconds;
-    const target = floor + (parseInt(e.target.value, 10) / 1000) * Math.max(0.001, p.duration - floor);
+    const end = seekSpanEnd(p);
+    let target = floor + (parseInt(e.target.value, 10) / 1000) * Math.max(0.001, end - floor);
+    // beyond the rendered frontier (streaming): redirect the race IMMEDIATELY —
+    // no debounce (nothing audible changes until the frontier arrives), and
+    // the raf shows the pending target so the knob never snaps back
+    if (!p.complete && Math.round(target * SAMPLE_RATE) > p.totalFrames - 1) {
+      state.pendingSeek = Math.round(target * SAMPLE_RATE);
+      state.pendingSeekPlaying = p.playing;
+      state.pendingRestore = null;   // the drag is the newest position intent
+      setStatus('buffering…');
+      return;
+    }
+    // within the frontier: cancel any race, then apply on the debounce (the
+    // short delay avoids a source-restart per intermediate drag position).
+    // The generation check makes a stale timer a no-op if a re-render or track
+    // switch began inside the window (it must not seek a NEW stream or clear
+    // a pendingRestore a settings change just captured).
+    state.pendingSeek = null;
+    if (p.complete && target >= p.duration) target = Math.max(0, p.duration - 0.05);
+    const gen = state.gen;
     clearTimeout(seekTimer);
     seekTimer = setTimeout(() => {
-      const ok = p.seek(target);
-      if (!ok && !p.complete) {
-        state.pendingSeek = Math.round(target * SAMPLE_RATE);   // wait for the frontier
-        state.pendingSeekPlaying = p.playing;
-        setStatus('buffering…');
-      } else if (!p.playing) {
-        refreshPausedDisplay(target);
-      }
+      if (state.gen !== gen) return;
+      p.seek(target);
+      state.pendingRestore = null;   // a drag supersedes a pending restore
+      if (!p.playing) refreshPausedDisplay(target);
     }, 120);
   });
 
@@ -1174,6 +1229,7 @@ async function init() {
       if (!ok && !state.player.complete) {
         state.pendingSeek = Math.round(t * SAMPLE_RATE);
         state.pendingSeekPlaying = state.player.playing;
+        state.pendingRestore = null;   // the key-seek is the newest position intent
         setStatus('buffering…');
       }
     }

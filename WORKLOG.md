@@ -2704,3 +2704,103 @@ that is not present in this environment; none may be invented). Visual
 verification therefore rests on the programmatic pixel suite, exactly as in
 the prior sessions' audits. Re-run `node scripts/vlm_audit.mjs` from /home/z
 with credentials to add the VLM layer.
+
+### SESSION 8 (2026-12-24) — slider-lag elimination + paused-re-render CRITICAL fix + SFX/cutscene verification
+
+CONTEXT: the session-7 directive (slider lag, SFX/cutscene audit, HW accuracy)
+was already implemented and deployed (fc3a79f). This session verified the
+claims LIVE, measured the remaining latency paths, and fixed what was found.
+
+MEASUREMENTS (headless Chromium, B2 hw, probes in my-project/scripts/):
+- Completed-render slider seek: 8 ms (instant — no work needed).
+- Rapid scrub (5 drags): worst 139 ms (the 120 ms debounce — standard).
+- Mode toggle mid-song at 60 s (uncached key): ~4.5 s silence while the
+  deterministic re-render races (~14x in-browser; LRU caches repeat toggles).
+- Loop-on slider BEFORE this session: the slider mapped to [floor, frontier]
+  with the frontier only ~1.5 s ahead — a full-right drag advanced the
+  position by just 1.5 s and the range ran away from the user (the real
+  "slider feels broken/laggy" path on loop-on playback).
+
+FIXES (js/main.js):
+1. STREAM_HORIZON 30 s replaces the 1.5 s render-ahead for loop-on streams
+   (makeGate). Bounded memory (30 s ahead + 90 s retention ≈ 42 MB).
+2. seekSpanEnd(): the slider maps [floor, complete ? duration :
+   max(frontier, pos+30)] — video-buffer semantics; the right edge reaches
+   30 s past the playhead while a stream renders.
+3. Beyond-frontier drags set pendingSeek IMMEDIATELY (no debounce; the race
+   redirects per input event) and clear pendingRestore (newest intent wins).
+   The raf displays the pending TARGET (clock/knob/viz) — no knob snap-back.
+   Audio keeps playing at the old spot until the frontier arrives (no silence).
+4. Completed-render right edge clamps to duration-0.05 (was a silent no-op;
+   the restart-at-end rule made exactly-100% restart the track).
+5. The debounced within-frontier apply carries a generation check (a stale
+   timer must not seek a NEW stream or clear a pendingRestore a settings
+   change just captured — cross-checked against audit agent F2).
+6. togglePlayPause blocked while a paused re-render's restore is pending;
+   rerenderIfLoaded proceeds on a held pendingRestore with an empty stream.
+
+CRITICAL BUG FOUND + FIXED (playFromPaused): the fresh-render path never
+reset the StreamPlayer — ANY settings change while PAUSED with an uncached
+key CONCATENATED the new render onto the old stream (paused loop-off after a
+loop-on stream: 146 s of audio on an 83 s track; the position restore landed
+at the wrong audio). playFrom now resets via stop(); playFromPaused gained
+the same reset. Proven live pre/post (slider probe S-E: dur 146 -> 83.0,
+pos restored exactly, resume correct). E2E H5/H5b added as the regression.
+
+TESTS: E2E 58/58 (C5 rewritten for the horizon: rapid-press phase proves
+pendingSeek observable + raced landing; spaced-press phase proves +45 s
+walking). NEW slider-semantics probe 13/13 (right-edge +30 s target,
+immediate pendingSeek, audio-continues-during-race, no snap-back, paused
+races, concatenation regression, completed clamps). visual_audit 31/31.
+compare --all 40/40, --extra 9/9 (HW byte-identity re-verified). modernEngine/
+ambientTables/corpus 40/40/sf2/flac 491/mp3 48/midi 4450/driverCheck ALL.
+
+SFX/CUTSCENE VERIFICATION (user ask; in-line, evidence re-read in the fresh
+clone at my-project/ref/silent-hill-decomp — the Task transport failed 2x):
+- SPU voice key-on exists ONLY in libsd (smf_io.c/smf_snd.c — sequenced
+  music + the Sd_SfxPlay family) and sd_call.c (Sd_SfxPlay 406-500: general
+  SdVoKeyOn; radio loops SdUtKeyOnV on FIXED voices 22/23). No game-code
+  SpuSetKey* callers outside libsd. All replicated (ambient preview uses the
+  same verbatim SdVoKeyOn/SdUtKeyOnV chain; goldens byte-identical).
+- XA/CD audio (voice lines, cutscene STR movies, ending songs):
+  Sd_XaAudioPlay sd_call.c:853-1078 = CdlSetmode RT|SF + CdlSetfilter +
+  CdlReadN + SdSetSerialVol (per-line volume, default 84); cutscenes
+  stream.c:211 SsSetSerialVol(0,80,80) + CdlModeStream|Speed|RT|Size1 with
+  MDEC decode. CD-domain — nothing to synthesize from KDT/VAB. Correctly
+  excluded and documented (README scope notes).
+- Reverb depth: changed ONLY by SD_InitStruct (20, sd_call.c:334) and the
+  ambient VAB loader tasks 170-204 (sd_call.c:1313-1321). Matches the player.
+- Boot volumes: b_konami.c:150 -> Settings_RestoreDefaults (settings_reset.c:
+  16-34) -> volumeBgm/Se = Q7(1.0)=128 BEFORE any audio (the session-7 D1
+  retail-default chain; 46 goldens regenerated on it then, re-verified now).
+- KDT loop: driver-internal per-track loop markers (smf_mid.c:445-503,
+  mf_loop_point_4/mf_loop_count_22; loop_start_flag EOF rewind 931-972);
+  SdSeqPlay's 3rd arg is INERT (sd_seq_loop_mode written smf_snd.c:944,
+  never read). Ambient loop: VAG ADPCM flags + loop_addr=VAG start (one
+  key-on sustains); room scripts key one-shots via the SFX path
+  (map3_s02_2.c:127 Sfx_WithFlagsPlay(Sfx_Unk1523) — no continuous auto
+  keyed room tone for MAP302).
+- Noise generator / pitch modulation / SpuSetIRQ: ZERO callers in src/.
+VERDICT: nothing missed beyond what the README scope notes already exclude.
+
+HW ACCURACY: compare --all 40/40 + --extra 9/9 byte-identical against the C
+harness built from the game's own libsd source (vendored verbatim — diff
+empty, session-7 agent D), now also re-verified at this session's HEAD.
+
+SANDBOX INCIDENT (recorded for future sessions): mid-session the sandbox
+restored a SESSION-6 snapshot of tools-repo (the session-7 pull and the first
+session-8 commit 05ffcb9 were local-only and lost; scripts/, ref/, /tmp also
+reverted). Recovered from origin (fc3a79f) + full re-apply of session-8
+changes from the conversation + full battery re-run (all green again).
+LESSON REINFORCED: PUSH AFTER EVERY COMMIT — never leave commits local.
+
+AUDIT STATUS: Task transport failed 2x (context deadline / unmarshal — same
+as session 7); one haiku audit ran but read the ROLLED-BACK tree (its §0
+"makeGate does not exist" was true of the stale snapshot it saw), so its
+findings were cross-checked manually against the real code: F2 (stale
+debounce timer) → fixed via the generation check (real, narrow); F3 (seeking
+stuck on release-outside) → false positive (range inputs get implicit
+pointer capture per the PE spec; rounds 3/4 hardening stands); F4 → already
+fixed (right-edge clamp); F5 → false positive (stop() clears totalFrames,
+the guard returns); F6 → cosmetic, unchanged. Report-only; nothing committed
+by the agent.
