@@ -123,7 +123,12 @@ export class StreamPlayer {
     let pos = fromSec === undefined ? this._pausePos : Math.round(fromSec * this.sampleRate);
     if (!Number.isFinite(pos)) pos = 0;
     pos = Math.max(0, Math.min(pos, this.totalFrames - 1));
-    if (pos >= this.totalFrames - 1) pos = 0;   // at the end → restart
+    // "at the end → restart" applies to a COMPLETED render only. On a live
+    // stream the frontier is NOT the end — pos at/next to it must play at the
+    // buffer edge (the scheduler appends more as the render advances), never
+    // restart the track from 0 (audit K5: a pendingSeek landing exactly on a
+    // step boundary restarted playback)
+    if (this.complete && pos >= this.totalFrames - 1) pos = 0;
     this._stopSources();
     // resolve the chunk containing pos; playback starts mid-chunk at _pendingOffset
     let idx = this._chunkIndexFor(pos);

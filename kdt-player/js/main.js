@@ -392,10 +392,21 @@ function makeGate(signal) {
       const p = state.player;
       if (!p) return;
       const frontier = p.totalFrames;
-      // a pending seek beyond the frontier: race there unthrottled
-      if (state.pendingSeek != null && state.pendingSeek > frontier) return;
-      const need = Math.round(p.positionSeconds * SAMPLE_RATE) + Math.round(STREAM_HORIZON * SAMPLE_RATE);
-      if (frontier < need) return;         // behind the playhead target → render on
+      // race targets: a pending seek OR a pending paused-restore beyond the
+      // frontier (the restore's position can be far past the parked playhead
+      // — playFromPaused zeroes it — audit K1: without this the render parked
+      // at the horizon and a restore >30 s never arrived, bricking playback)
+      const raceTo = Math.max(
+        state.pendingSeek != null ? state.pendingSeek : 0,
+        state.pendingRestore ? Math.round(state.pendingRestore.pos * SAMPLE_RATE) : 0
+      );
+      if (raceTo > frontier) return;              // race there unthrottled
+      // the horizon anchors to the EFFECTIVE position: during a paused
+      // re-render the player's positionSeconds is 0 (stream reset), so the
+      // restore position must carry the anchor (same K1 fix)
+      const basePos = state.pendingRestore ? state.pendingRestore.pos : p.positionSeconds;
+      const need = Math.round(basePos * SAMPLE_RATE) + Math.round(STREAM_HORIZON * SAMPLE_RATE);
+      if (frontier < need) return;         // behind the target → render on
       await new Promise(r => setTimeout(r, 120));   // ahead → idle
     }
   };
@@ -528,6 +539,17 @@ async function playFrom(sec) {
       if (state._render && state._render.promise === promise) state._render = null;
       if (state.gen !== gen) return rendered;
       state.player.setComplete();
+      // a pending seek past the FINITE end (loop-off of a deep loop-on
+      // position): the once-through content can never reach it — restart the
+      // pass from the top instead of buffering forever
+      if (state.pendingSeek != null && state.pendingSeek >= state.player.totalFrames) {
+        const wasPlaying = state.pendingSeekPlaying;
+        state.pendingSeek = null;
+        state.pendingSeekPlaying = false;
+        setStatus('ready');
+        if (wasPlaying) { state.player.play(0); startRaf(); updateTransport(); }
+        else { state.player.seek(0); refreshPausedDisplay(0); }
+      }
       if (!wantLoop) {
         // B20 fix: pin the now-current render BEFORE cachePut — otherwise the
         // LRU can evict the just-cached entry (it was not pinned), forcing a
@@ -870,6 +892,19 @@ async function playFromPaused(pos) {
         state.player.append(chunk);
         liveObj.duration = total / SAMPLE_RATE;   // keep the roll window live
         viz.setDuration(liveObj.duration);
+        // a drag during the race (pendingSeek) applies here exactly as in
+        // playFrom — without this branch the seek was silently dropped with a
+        // permanent clock/audio desync (audit K2)
+        if (state.pendingSeek != null && total >= state.pendingSeek) {
+          const target = Math.min(state.pendingSeek / SAMPLE_RATE,
+                                  (state.player.totalFrames - 1) / SAMPLE_RATE);
+          const wasPlaying = state.pendingSeekPlaying;
+          state.pendingSeek = null;
+          state.pendingSeekPlaying = false;
+          setStatus('ready');
+          if (wasPlaying) { state.player.play(target); startRaf(); updateTransport(); }
+          else { state.player.seek(target); refreshPausedDisplay(target); }
+        }
         // a user drag during the race (pendingSeek/pendingRestore cleared by
         // the drag handlers) is the NEWER position intent — the restore branch
         // only fires while no drag has superseded it
@@ -879,6 +914,11 @@ async function playFromPaused(pos) {
           state.player.seek(pp);
           updateAfterPausedLoad(null);
           setRowStatus(t.id, state.loop ? '∞' : fmtTime(total / SAMPLE_RATE));
+          // the paused loop-ON render continues in the background, but the
+          // user-visible work is DONE once the restore lands — the transport
+          // must not show '…' for the rest of the stream (audit K7, the B5
+          // fix's paused-path counterpart)
+          if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
         }
       },
       onLiveEvents: (evs) => { if (state.gen === gen) { events.push(...evs); viz.appendEvents(evs); } },
@@ -890,13 +930,33 @@ async function playFromPaused(pos) {
     const rendered = await promise;
     if (state.gen !== gen) return;
     state.player.setComplete();
+    // a restore/seek position past the FINITE end (loop-off of a deep
+    // loop-on position): consume the intent — restart the once-through pass
+    // from the top (pre-fix the intent was silently dropped: stuck restore,
+    // position reset to 0 with a stale pendingRestore blocking nothing)
+    const stuckRestore = state.pendingRestore
+      && Math.round(state.pendingRestore.pos * SAMPLE_RATE) >= state.player.totalFrames;
+    const stuckSeek = state.pendingSeek != null && state.pendingSeek >= state.player.totalFrames;
+    if (stuckRestore || stuckSeek) {
+      state.pendingRestore = null;
+      state.pendingSeek = null;
+      state.pendingSeekPlaying = false;
+      state.player.seek(0);
+      updateAfterPausedLoad(null);
+    }
     if (!state.loop) { cachePut(key, rendered); t.duration = rendered.duration; }
     updateAfterPausedLoad(null);
     if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
     setRowStatus(t.id, state.loop ? '∞' : fmtTime(t.duration || 0));
     updateRowClasses();
   } catch (e) {
-    if (e && e.message === 'render cancelled') return;
+    if (e && e.message === 'render cancelled') {
+      // mirror playFrom's cancel path: the generation owner must clear the
+      // rendering flag or a superseded paused render leaves the transport
+      // showing '…' forever (audit K6a)
+      if (state.renderingGen === gen) { state.rendering = false; setStatus('ready'); updateTransport(); }
+      return;
+    }
     console.error(e);
     toast('Re-render failed: ' + (e && e.message ? e.message : e), 'bad');
     if (state.renderingGen === gen) { state.rendering = false; updateTransport(); }
@@ -1091,11 +1151,27 @@ async function init() {
     const floor = p.seekFloorSeconds;
     const end = seekSpanEnd(p);
     let target = floor + (parseInt(e.target.value, 10) / 1000) * Math.max(0.001, end - floor);
-    // beyond the rendered frontier (streaming): redirect the race IMMEDIATELY —
-    // no debounce (nothing audible changes until the frontier arrives), and
-    // the raf shows the pending target so the knob never snaps back
-    if (!p.complete && Math.round(target * SAMPLE_RATE) > p.totalFrames - 1) {
-      state.pendingSeek = Math.round(target * SAMPLE_RATE);
+    // a newer drag ALWAYS disarms any armed debounce (audit K4: a within→
+    // beyond crossing inside 120 ms left the stale timer armed — it fired the
+    // superseded position, then the race jumped again: a double-jump)
+    clearTimeout(seekTimer);
+    const t = Math.round(target * SAMPLE_RATE);
+    if (!p.complete && t > p.totalFrames - 1) {
+      if (t <= p.totalFrames) {
+        // EXACTLY the frontier (the parked right edge): the last rendered
+        // frame already exists — seek there NOW (audit K3: pendingSeek ==
+        // frontier idled the gate forever, 'buffering…' stuck while paused)
+        const edge = (p.totalFrames - 1) / SAMPLE_RATE;
+        state.pendingSeek = null;
+        state.pendingRestore = null;   // the drag is the newest position intent
+        p.seek(edge);
+        if (!p.playing) refreshPausedDisplay(edge);
+        return;
+      }
+      // beyond the rendered frontier: redirect the race IMMEDIATELY — no
+      // debounce (nothing audible changes until the frontier arrives), and
+      // the raf shows the pending target so the knob never snaps back
+      state.pendingSeek = t;
       state.pendingSeekPlaying = p.playing;
       state.pendingRestore = null;   // the drag is the newest position intent
       setStatus('buffering…');
@@ -1109,7 +1185,6 @@ async function init() {
     state.pendingSeek = null;
     if (p.complete && target >= p.duration) target = Math.max(0, p.duration - 0.05);
     const gen = state.gen;
-    clearTimeout(seekTimer);
     seekTimer = setTimeout(() => {
       if (state.gen !== gen) return;
       p.seek(target);
@@ -1123,9 +1198,10 @@ async function init() {
     if (!state.lib.playlists.some(p => p.id === id)) return;
     state.lib.setMeta('currentPlaylistId', id);
     state.lib.persistMeta();
-    if (state.player) state.player.stop();
-    state.gen++;
-    cancelInFlightRender();
+    // full teardown (audit K6b: the old manual teardown leaked rendering /
+    // pendingRestore / pendingSeek — a later settings change could restore a
+    // stale position from the PREVIOUS playlist's track)
+    stopPlayback();
     state.currentId = null;
     const items = currentPlaylist().items;
     if (items.length) select(items[0]); else clearNowPlaying();
@@ -1226,15 +1302,19 @@ async function init() {
     if (e.code === 'ArrowRight' && !e.shiftKey && state.player && state.player.totalFrames) {
       const t = state.player.positionSeconds + 5;
       const ok = state.player.seek(t);
-      if (!ok && !state.player.complete) {
+      if (ok) {
+        state.pendingSeek = null;      // a successful seek supersedes any race
+      } else if (!state.player.complete) {
         state.pendingSeek = Math.round(t * SAMPLE_RATE);
         state.pendingSeekPlaying = state.player.playing;
         state.pendingRestore = null;   // the key-seek is the newest position intent
         setStatus('buffering…');
       }
     }
-    if (e.code === 'ArrowLeft' && !e.shiftKey && state.player && state.player.totalFrames)
-      state.player.seek(Math.max(state.player.seekFloorSeconds, state.player.positionSeconds - 5));
+    if (e.code === 'ArrowLeft' && !e.shiftKey && state.player && state.player.totalFrames) {
+      if (state.player.seek(Math.max(state.player.seekFloorSeconds, state.player.positionSeconds - 5)))
+        state.pendingSeek = null;      // a successful seek supersedes any race
+    }
     if (e.code === 'ArrowRight' && e.shiftKey) next(false);
     if (e.code === 'ArrowLeft' && e.shiftKey) prev();
   });

@@ -2804,3 +2804,69 @@ pointer capture per the PE spec; rounds 3/4 hardening stands); F4 → already
 fixed (right-edge clamp); F5 → false positive (stop() clears totalFrames,
 the guard returns); F6 → cosmetic, unchanged. Report-only; nothing committed
 by the agent.
+
+### SESSION 8 — AUDIT ROUND 2 (agents K/L/M) + fixes (all live-proven)
+
+Three parallel agents ran (transport recovered; each verified HEAD state first
+after the round-1 stale-tree incident).
+
+AGENT M (SFX/cutscene verification, decomp evidence): ALL 7 claims VERIFIED,
+verdict NOTHING-MISSED. Key citations: radio loops SdUtKeyOnV voices 22/23
+(sd_call.c:458/466); Sd_SfxPlay general SdVoKeyOn (:473); zero SpuSetKey*
+callers outside libsd; XA = CdlSetmode(Speed|RT|SF)+CdlSetfilter+CdlReadN+
+SdSetSerialVol, STR cutscenes SsSetSerialVol(0,80,80) stream.c:211 + MDEC;
+reverb depth only SD_InitStruct(20) + ambient loader 170-204 (the third
+writer replay_reverb_set smf_io.c:537 is provably dead — seq_reverb_depth_536
+only ever 0); boot volumes 128/128 via b_konami.c:150 BEFORE any audio;
+sd_seq_loop_mode written smf_snd.c:944 never read; ambient no auto-key-on,
+room scripts key one-shots (map3_s02_2.c:127), loop = VAG ADPCM flags
+(loop_addr=VAG start smf_snd.c:1450); SpuSetIRQ/noise/PMON zero callers.
+Footnotes only (dead code: SdVbKeyOn/SdSeqReplay/SsSetMVol shims; XA preload
+variant for credits; CdMix mono/stereo CD routing). HW output remains 100%
+byte-identical (goldens re-run after every fix round).
+
+AGENT L (test audit): H5 empirically catches the concatenation bug (revert
+injection -> dur 118s FAIL, 35s margin); C5 not vacuous (each conjunct fails
+under its regression). Fixes applied: C5 phase-2 made speed-robust (16 x 0.5s,
+assert +35 — was 12 x 0.35s/+45 with only 1.2-1.8x headroom); H5p guard
+asserts the fresh-render path (cold cache invariant pinned); H5b two-sided
+bound. INFO: keyboard-seek stale-pendingSeek (fixed with L8 below).
+
+AGENT K (code audit) found 1 CRITICAL + 5 MAJOR in the session-8 paused-path
+interactions — ALL FIXED and regression-tested:
+- K1 CRITICAL gate starvation: makeGate's need anchored to positionSeconds,
+  but playFromPaused zeroes it (stream reset) — paused LOOP-ON re-render past
+  30 s parked forever (H5 tested loop-off = gateless, so it passed). FIX:
+  gate races to max(pendingSeek, pendingRestore.pos) and anchors the horizon
+  to the pendingRestore position during paused re-renders. E2E H6/H6b + probe
+  S-F cover it (restore at 91.6 s lands exactly, transport recovers).
+- K2 pendingSeek dropped in playFromPaused's onFrontier (no apply branch —
+  drags during paused races desynced clock/audio permanently). FIX: mirrored
+  playFrom's apply branch (clamped to the frontier edge).
+- K3 parked right-edge drag stuck 'buffering…' (pendingSeek == frontier idled
+  the gate; seek refuses pos == totalFrames). FIX: the exact-frontier case
+  seeks to the last rendered frame immediately. Probe S-G: 0.01 s.
+- K4 stale debounce on within->beyond crossing inside 120 ms (double-jump).
+  FIX: every input disarms the armed timer first. Probe S-H/S-Hb.
+- K5 play() restart-at-0 fired on LIVE streams at the frontier boundary
+  (pendingSeek landing on a step boundary restarted the track; paused apply
+  dropped target == totalFrames). FIX: restart-at-0 only when complete; live
+  streams clamp to the buffer edge. Paused apply clamps too.
+- K6 playlist switch during a paused race leaked rendering/pendingRestore
+  (dead transport; cross-track restore bleed). FIX: switchPlaylist uses the
+  full stopPlayback teardown; playFromPaused's cancel path clears rendering
+  (mirrors playFrom).
+- K7 paused loop-on restore left rendering=true forever ('…' button while
+  playing). FIX: rendering clears when the restore lands (B5's paused twin).
+- K8 knob re-base after drags on growing spans: cosmetic/intended (documented).
+- NEW semantic (found while fixing K1's test): a paused/seek position PAST the
+  finite once-through end (loop-off of a deep loop-on position) is consumed
+  at render completion with a restart from the top — both playFrom and
+  playFromPaused (pre-fix: silently dropped, stuck 'buffering…'/restore).
+  Probe S-E asserts it.
+- L8: successful keyboard seeks now clear any stale pendingSeek (both arrows).
+
+STATE: E2E 61/61 (2 consecutive full runs, zero fails; +H5p/H6/H6b, C5/H5b
+updated) · slider probe 17/17 · visual_audit 31/31 · compare --all 40/40 ·
+--extra 9/9 byte-identical · modernEngine/ambientTables/corpus 40/40/sf2/flac
+491/mp3 48/midi 4450/driverCheck ALL PASS.

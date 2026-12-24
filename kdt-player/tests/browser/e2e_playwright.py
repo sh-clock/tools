@@ -466,6 +466,14 @@ def main():
         page.wait_for_function("() => !window.__state.player.playing", timeout=5000)
         pos_paused = ev("() => window.__state.player.positionSeconds")
         page.click('#btnLoop')                     # loop OFF while paused
+        # guard: the fresh-render path must actually be taken (a warm cache
+        # would satisfy every later assertion vacuously — audit L2)
+        try:
+            page.wait_for_function("() => window.__state.rendering === true", timeout=5000)
+            fresh_render = True
+        except Exception:
+            fresh_render = False
+        check(fresh_render, 'H5p: paused loop-off takes the fresh-render path (cache cold)')
         try:
             page.wait_for_function(
                 "() => !window.__state.rendering && !window.__state.player.playing"
@@ -485,10 +493,53 @@ def main():
         try:
             page.wait_for_function("() => window.__state.player.playing", timeout=10000)
             pos_r = ev("() => window.__state.player.positionSeconds")
-            check(pos_r > pos_paused - 1.0, 'H5b: resume after paused re-render plays from the restored pos',
+            check(pos_paused - 1.0 < pos_r < pos_paused + 3.0,
+                  'H5b: resume after paused re-render plays from the restored pos',
                   f'pos {pos_r:.1f}s (paused at {pos_paused:.1f}s)')
         except Exception as e:
             check(False, 'H5b: resume after paused re-render plays from the restored pos',
+                  f'err={str(e)[:100]}')
+
+        # ------------------------------------------------------------ H6
+        # paused LOOP-ON re-render past the 30 s horizon (audit K1): the gate
+        # must race to the pendingRestore position even though the player's
+        # positionSeconds is 0 (stream reset) — pre-fix, the render parked at
+        # 30 s and the restore never arrived (bricked transport)
+        reload_fresh_db()
+        drop(['B2.KDT', 'B2.VAB'])
+        page.click('#btnLoop')
+        page.evaluate("() => document.activeElement && document.activeElement.blur()")
+        click_row(1)
+        page.wait_for_function("() => window.__state.player.playing", timeout=20000)
+        page.wait_for_function("() => window.__state.player.positionSeconds > 2", timeout=20000)
+        for _ in range(7):                        # walk to ~37 s (past 30 s)
+            page.keyboard.press('ArrowRight')
+            page.wait_for_timeout(400)
+        page.wait_for_function("() => window.__state.player.positionSeconds > 33", timeout=20000)
+        page.click('#btnPlay')                     # pause
+        page.wait_for_function("() => !window.__state.player.playing", timeout=5000)
+        pos6 = ev("() => window.__state.player.positionSeconds")
+        # toggle a LAYER while paused+loop-on: re-render with the gate active
+        page.click('#layerPanel input[data-layer="1"]')
+        try:
+            page.wait_for_function(
+                "() => window.__state.pendingRestore == null && window.__state.rendering === false",
+                timeout=60000)
+            st6 = ev("""() => ({pos: window.__state.player.positionSeconds,
+                                playing: window.__state.player.playing,
+                                btn: document.querySelector('#btnPlay').textContent,
+                                loop: window.__state.loop})""")
+            check(st6['loop'] and not st6['playing'] and st6['btn'] != '…'
+                  and abs(st6['pos'] - pos6) < 3.0,
+                  'H6: paused loop-on re-render past the horizon restores (gate races)',
+                  f"paused@{pos6:.1f}s -> pos {st6['pos']:.1f}s btn={st6['btn']!r} loop={st6['loop']}")
+            page.click('#btnPlay')
+            page.wait_for_function("() => window.__state.player.playing", timeout=10000)
+            pos6r = ev("() => window.__state.player.positionSeconds")
+            check(pos6r > pos6 - 1.0, 'H6b: resume works after the horizon restore',
+                  f'pos {pos6r:.1f}s')
+        except Exception as e:
+            check(False, 'H6: paused loop-on re-render past the horizon restores (gate races)',
                   f'err={str(e)[:100]}')
 
         # ------------------------------------------------------------ I
@@ -626,17 +677,20 @@ def main():
             timeout=30000)
         pos1 = ev("() => window.__state.player.positionSeconds")
         # phase 2 — SPACED presses: each +5 s lands (instant within the
-        # frontier), walking far beyond the 30 s horizon
-        for _ in range(12):
+        # frontier or raced at ~20x realtime), walking beyond the 30 s horizon.
+        # 16 presses x 0.5 s stays robust down to ~4.5x realtime (measured
+        # hosts: 20.8x; WORKLOG slowest in-browser 14x) — audit L1
+        for _ in range(16):
             page.keyboard.press('ArrowRight')
-            time.sleep(0.35)
+            time.sleep(0.5)
         try:
             page.wait_for_function(
                 "() => window.__state.pendingSeek == null && window.__state.player.playing",
                 timeout=30000)
             pos2 = ev("() => window.__state.player.positionSeconds")
             # phase 1 lands one horizon out (~+30 s); phase 2 walks ~+60 more
-            check(saw_pending and pos1 > pos0 + 25 and pos2 > pos1 + 45,
+            # (assert +35: the horizon reach, robust on slow hosts)
+            check(saw_pending and pos1 > pos0 + 25 and pos2 > pos1 + 35,
                   'C5: seek beyond frontier buffers then resumes at the target',
                   f'sawPending={saw_pending} pos {pos0:.1f} -> {pos1:.1f} -> {pos2:.1f}')
         except Exception as e:
