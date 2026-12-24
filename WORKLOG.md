@@ -2870,3 +2870,62 @@ STATE: E2E 61/61 (2 consecutive full runs, zero fails; +H5p/H6/H6b, C5/H5b
 updated) · slider probe 17/17 · visual_audit 31/31 · compare --all 40/40 ·
 --extra 9/9 byte-identical · modernEngine/ambientTables/corpus 40/40/sf2/flac
 491/mp3 48/midi 4450/driverCheck ALL PASS.
+
+### SESSION 9 (2026-12-24, PARALLEL SESSION — DUPLICATION REPORT + VERIFICATION)
+
+CONTEXT: a second parallel session (this one) was launched from the same continuation
+summary and independently executed the SAME directive set (slider lag, playlists/rename/
+storage, standalone VAB + game-accurate loop, harness, viz zoom, copy cleanup, SFX/
+cutscene audit). It discovered session 7-8's work only at push time (rebase conflict).
+
+OUTCOME: sessions 7-8's implementation is kept as main (it is the more-audited state:
+two full audit rounds beyond initial, agents K/L/M, live-proven slider fixes). The
+parallel session's independent implementation is preserved on branch
+`parallel-session9` (one commit: full streaming/snapshot architecture).
+
+RESEARCH AGREEMENTS (independently derived, matching sessions 7-8 — cross-validated):
+- Reverb depth table g_Sd_ReverbDepths[36] is indexed by the AMBIENT VAB task
+  (170..204), not by BGM song; BGM never changes reverb depth (boot value 20).
+- Standalone VAB = bank 2 @ D_800A9FDC[2] = 0x27630; nothing is keyed by the loader;
+  playback is game-code SFX key-ons (Sd_SfxPlay → SdVoKeyOn → SdUtKeyOnV).
+- Single-key-on ADSR truth: a looping VAG sounds only as long as its tone ADSR
+  allows — the MAP302 drones decay in ~1.2 s (C-harness golden proven). Sustained
+  room tones exist only where the tone ADSR sustains.
+- SFX/cutscene audio paths: XA (voice) + STR movies are CD-domain (SdSetSerialVol /
+  SsSetSerialVol 80/80) — NOT SPU; no CD-DA anywhere; nothing was missed for the
+  SPU-based player. HW output is complete: verified again this session.
+- "B2 has TWO related tracks": every retail .KDT contains TWO concatenated KDT1
+  sequences; the 2nd is a truncated byte-identical duplicate. The game loads only
+  the first (audio table fileSize ends exactly at the 2nd header) — so does the
+  player. (Sessions 7-8 read it as the two layer variants of the B2 entry — also
+  true; both facts are recorded here.)
+
+VERIFICATION OF MAIN BY THIS SESSION (trust but verify — all run locally):
+- compare --all 40/40, --extra 9/9 (byte-identical incl. loop-on/capoff/authored
+  goldens), ambientTables with live decomp cross-check, modernEngine, corpus 40/40,
+  midi 4450, sf2, flac 491, mp3 48, E2E (rapid-next + full 61), visual_audit 31/31.
+- Independent latency measurements (tests/browser/measure_main.py): click-to-audio
+  0.27 s; slider input handler 0.1 ms; zero page/console errors.
+- VLM visual audit COMPLETED (sessions 7-8 could not — no provisioned endpoint in
+  their sandbox): 6 states captured (tests/browser/vlm-main/), audited via z-ai
+  vision — layout intact, no overlap/black-box/misalignment defects, zoom window
+  confirmed, voices/spectrum live in playing states. One capture note: the ambient
+  piano-roll placeholder ("no notes") can appear in a single frame before the
+  key-on events flow; visual_audit's canonical ambient-phase checks cover the
+  rendered state — not a defect.
+
+BRANCH parallel-session9 (NOT merged — documented technique for future use):
+- Engine-state snapshot/restore (js/core/snapshot.js): prototype-preserving deep
+  clone of the full libsd+SPU state PLUS the SPU reverb work-area bytes. Without
+  the work-area copy, seek-BACK replays read "future" reverb RAM cells and diverge
+  (proven by 50/50 byte-exact tests incl. seek-back, both engines).
+- Snapshot seeks make ANY seek ~150 ms regardless of distance (vs waiting for the
+  frontier at ~26x realtime). Streaming straight-render == renderFullTrack
+  bit-exact (22/22). Its VAB harness (vab_main.c, byte-exact goldens for room/bank
+  modes) and playlist/rename/storage implementation are equivalent in outcome to
+  main's.
+- If far-seek latency beyond the render horizon ever becomes a complaint again,
+  port snapshot.js + the renderer's snapshot cadence onto main's architecture;
+  the 50-test byte-exactness suite (tests/node on that branch) is the safety net.
+
+STATE: main is the canonical player. All directives verified complete on main.
