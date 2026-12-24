@@ -8,6 +8,9 @@
 //  - voice meters: 30 Hz snapshots of the REAL engine voice registers
 //    (ADSR envelope, pitch, note, channel) captured during the render
 //  - spectrum: AnalyserNode on the player output
+//
+// The roll supports zoom/pan (wheel / drag / dblclick). It is PURE view state:
+// zooming never pauses, seeks or starts playback.
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const CH_COLORS = [
@@ -30,9 +33,16 @@ export class Visualizer {
     this._rollBitmap = null;    // offscreen static layer
     this._analyser = null;
     this._specData = null;
+    // zoom view state (zoomSec null/0 = whole song)
+    this.zoomSec = null;        // visible window length in seconds
+    this.zoomCenterSec = null;  // window center (meaningful when zoomed only)
+    this._zoomDirty = false;    // window moved -> rebuild the bitmap lazily
+    this._lastNow = undefined;  // playhead-follow: time advancing = playing
+    this._drag = null;          // active pan drag {id, x}
     this._setup(canvasRoll);
     this._setup(canvasVoices);
     this._setup(canvasSpectrum);
+    this._wireRollInput(canvasRoll);
   }
 
   _setup(c) {
@@ -51,6 +61,7 @@ export class Visualizer {
       this._setup(c);
     });
     this._rollBitmap = null;   // redraw at the new size
+    this._zoomDirty = true;
   }
 
   /** Set the current song's authoritative data (from the full-track render). */
@@ -80,7 +91,117 @@ export class Visualizer {
       for (const n of q) spans.push({ start: n.start, end: this.duration, chan: n.chan, note: n.note, vel: n.vel });
     spans.sort((a, b) => a.start - b.start);
     this.spans = spans;
+    // keep the zoom window across songs, clamped to the new duration
+    const prevZoom = this.zoomSec, prevCenter = this.zoomCenterSec;
+    if (prevZoom > 0 && this.duration > 2) {
+      this.zoomSec = Math.min(prevZoom, this.duration);
+      if (this.zoomSec >= this.duration - 1e-9) {
+        this.zoomSec = null; this.zoomCenterSec = null;
+      } else {
+        const half = this.zoomSec / 2;
+        this.zoomCenterSec = Math.max(half, Math.min(this.duration - half,
+          prevCenter != null ? prevCenter : this.duration / 2));
+      }
+    } else {
+      this.zoomSec = null;
+      this.zoomCenterSec = null;
+    }
     this._rollBitmap = null;
+    this._zoomDirty = true;
+    this._updateCursor();
+  }
+
+  // ---- roll zoom/pan (view state only — never touches playback) ----
+  get zoomed() {
+    return !!(this.zoomSec && this.duration > 0 && this.zoomSec < this.duration);
+  }
+
+  /** Visible time range, or null when showing the whole song. */
+  _zoomWindow() {
+    if (!this.zoomed) return null;
+    const len = this.zoomSec;
+    const start = Math.max(0, Math.min(this.duration - len, this.zoomCenterSec - len / 2));
+    return { start, len };
+  }
+
+  /** Scale the window by factor (0.5 = in 2x, 2 = out), keeping anchorSec at
+   *  the same on-screen x. Clamped to [2s, duration]; reaching the whole song
+   *  resets to the overview. */
+  zoom(factor, anchorSec) {
+    if (!(factor > 0) || this.duration < 2) return;   // nothing zoomable
+    const win = this._zoomWindow();
+    const len = win ? win.len : this.duration;
+    const start = win ? win.start : 0;
+    if (!isFinite(anchorSec)) anchorSec = win ? this.zoomCenterSec : this.duration / 2;
+    const rel = Math.max(0, Math.min(1, (anchorSec - start) / len));   // anchor's x
+    const nw = Math.min(Math.max(len * factor, 2), this.duration);
+    if (nw >= this.duration - 1e-9) { this.zoomReset(); return; }
+    const half = nw / 2;
+    this.zoomSec = nw;
+    this.zoomCenterSec = Math.max(half, Math.min(this.duration - half, anchorSec + (0.5 - rel) * nw));
+    this._zoomDirty = true;
+    this._updateCursor();
+  }
+
+  zoomReset() {
+    this.zoomSec = null;
+    this.zoomCenterSec = null;
+    this._rollBitmap = null;   // back to the whole-song bitmap
+    this._zoomDirty = false;
+    this._updateCursor();
+  }
+
+  /** Pan the window by deltaSec, clamped to the song. No-op when zoomed out. */
+  zoomPan(deltaSec) {
+    if (!this.zoomed || !isFinite(deltaSec)) return;
+    const half = this.zoomSec / 2;
+    this.zoomCenterSec = Math.max(half, Math.min(this.duration - half, this.zoomCenterSec + deltaSec));
+    this._zoomDirty = true;
+  }
+
+  _updateCursor() {
+    this.roll.style.cursor = this.zoomed ? (this._drag ? 'grabbing' : 'grab') : '';
+  }
+
+  /** Wheel zoom + drag pan + dblclick reset on the roll canvas. */
+  _wireRollInput(c) {
+    // wheel: zoom at the time under the mouse; ctrl (trackpad pinch) is finer
+    c.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (this.duration < 2) return;
+      const fine = e.ctrlKey ? 1.05 : 1.15;
+      const r = c.getBoundingClientRect();
+      const win = this._zoomWindow();
+      const start = win ? win.start : 0, len = win ? win.len : this.duration;
+      const rel = r.width > 0 ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0.5;
+      this.zoom(e.deltaY > 0 ? fine : 1 / fine, start + rel * len);
+    }, { passive: false });
+
+    // drag to pan (zoomed only); the page never scrolls from the roll
+    c.style.touchAction = 'none';
+    c.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !this.zoomed) return;
+      this._drag = { id: e.pointerId, x: e.clientX };
+      try { c.setPointerCapture(e.pointerId); } catch (_) { /* unbacked pointer */ }
+      this._updateCursor();
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (!this._drag || e.pointerId !== this._drag.id) return;
+      const dx = e.clientX - this._drag.x;
+      this._drag.x = e.clientX;
+      const W = c._w || c.getBoundingClientRect().width;
+      if (W > 0) this.zoomPan(-(dx / W) * this.zoomSec);
+    });
+    const endDrag = (e) => {
+      if (!this._drag || (e.pointerId !== undefined && e.pointerId !== this._drag.id)) return;
+      this._drag = null;
+      this._updateCursor();
+    };
+    c.addEventListener('pointerup', endDrag);
+    c.addEventListener('pointercancel', endDrag);
+    c.addEventListener('lostpointercapture', endDrag);
+
+    c.addEventListener('dblclick', () => this.zoomReset());
   }
 
   attachAnalyser(analyser) {
@@ -94,11 +215,34 @@ export class Visualizer {
     this._drawSpectrum();
   }
 
-  // ---- piano roll: whole-song overview + playhead ----
+  // ---- piano roll: whole-song overview / zoom window + playhead ----
   _drawRoll(nowSec) {
     const c = this.roll, ctx = c.getContext('2d');
     const W = c._w, H = c._h;
-    if (!this._rollBitmap) this._buildRollBitmap();
+
+    // zoomed: the window follows the playhead while playing (playing = time
+    // advancing frame over frame — no timers, decided once per frame here)
+    if (this.zoomed && nowSec !== undefined) {
+      const advancing = this._lastNow !== undefined && nowSec > this._lastNow + 1e-4;
+      const win = this._zoomWindow();
+      if (advancing && win) {
+        const rel = (nowSec - win.start) / win.len;
+        if (rel < 0.1 || rel > 0.9) {   // left the middle 80% -> re-center
+          const half = win.len / 2;
+          this.zoomCenterSec = Math.max(half, Math.min(this.duration - half, nowSec));
+          this._zoomDirty = true;
+        }
+      }
+    }
+    this._lastNow = nowSec;
+
+    // (re)build the bitmap lazily — at most once per frame however often the
+    // window moved (wheel/pan can fire much faster than the RAF loop)
+    if (this._zoomDirty || !this._rollBitmap) {
+      this._buildRollBitmap();
+      this._zoomDirty = false;
+    }
+    const win = this._zoomWindow();
 
     ctx.fillStyle = BG;
     ctx.fillRect(0, 0, W, H);
@@ -110,16 +254,25 @@ export class Visualizer {
       ctx.fillText('no notes (play a track to populate)', 8, H / 2);
     }
 
-    // playhead
+    // playhead (x math against the window when zoomed)
     if (this.duration > 0 && nowSec !== undefined) {
-      const x = Math.max(0, Math.min(1, nowSec / this.duration)) * W;
-      ctx.strokeStyle = PLAYHEAD;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
-      ctx.fillStyle = PLAYHEAD;
-      ctx.beginPath();
-      ctx.moveTo(x - 5, 0); ctx.lineTo(x + 5, 0); ctx.lineTo(x, 7);
-      ctx.closePath(); ctx.fill();
+      let rel;
+      if (win) {
+        rel = (nowSec - win.start) / win.len;
+        if (rel < 0 || rel > 1) rel = null;   // outside the window: hidden
+      } else {
+        rel = Math.max(0, Math.min(1, nowSec / this.duration));
+      }
+      if (rel !== null) {
+        const x = rel * W;
+        ctx.strokeStyle = PLAYHEAD;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+        ctx.fillStyle = PLAYHEAD;
+        ctx.beginPath();
+        ctx.moveTo(x - 5, 0); ctx.lineTo(x + 5, 0); ctx.lineTo(x, 7);
+        ctx.closePath(); ctx.fill();
+      }
     }
   }
 
@@ -135,6 +288,12 @@ export class Visualizer {
     const octx = off.getContext('2d');
     octx.scale(dpr, dpr);
     this._rollBitmap = off;
+
+    // visible time range: the zoom window, or the whole song
+    const win = this._zoomWindow();
+    const t0 = win ? win.start : 0;
+    const dur = win ? win.len : this.duration;   // window length
+
     // note range from data
     let lo = 127, hi = 0;
     for (const s of this.spans) { if (s.note < lo) lo = s.note; if (s.note > hi) hi = s.note; }
@@ -153,15 +312,20 @@ export class Visualizer {
       }
     }
 
-    // time grid + labels: pick a step giving ~4-8 marks
-    const dur = this.duration;
-    let step = 5;
-    for (const s of [5, 10, 15, 30, 60, 120, 300, 600]) { step = s; if (dur / s <= 8) break; }
+    // time grid + labels: finer steps for narrow zoom windows, else ~4-8 marks
+    let step;
+    if (win && dur < 10) step = 1;
+    else if (win && dur < 30) step = 5;
+    else if (win && dur < 120) step = 15;
+    else {
+      step = 5;
+      for (const s of [5, 10, 15, 30, 60, 120, 300, 600]) { step = s; if (dur / s <= 8) break; }
+    }
     octx.fillStyle = TEXT;
     octx.font = '10px system-ui, sans-serif';
     octx.textAlign = 'center';
-    for (let t = step; t < dur; t += step) {
-      const x = (t / dur) * W;
+    for (let t = t0 > 0 ? Math.ceil(t0 / step) * step : step; t < t0 + dur; t += step) {
+      const x = ((t - t0) / dur) * W;
       octx.strokeStyle = GRID;
       octx.globalAlpha = 0.6;
       octx.beginPath(); octx.moveTo(x, 0); octx.lineTo(x, H); octx.stroke();
@@ -170,11 +334,11 @@ export class Visualizer {
     }
     octx.textAlign = 'left';
 
-    // notes
+    // notes (clipped to the visible range)
     for (const s of this.spans) {
-      const x0 = (s.start / dur) * W;
-      const x1 = (s.end / dur) * W;
-      if (x1 - x0 < 0.8 && x1 < 0) continue;
+      const x0 = ((s.start - t0) / dur) * W;
+      const x1 = ((s.end - t0) / dur) * W;
+      if (x1 <= 0 || x0 >= W) continue;   // fully outside the window
       const y = H - (s.note - lo + 1) * rowH;
       octx.fillStyle = CH_COLORS[s.chan % 16];
       octx.globalAlpha = 0.55 + 0.45 * Math.min(1, (s.vel || 1) / 0x1FFF);

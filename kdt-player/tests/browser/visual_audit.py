@@ -102,8 +102,10 @@ JS_CANVAS_AUDIT = r"""() => {
       playing: player && player.playing,
       pos: player ? player.positionSeconds : 0,
       dur: player ? player.duration : 0,
+      rendered: player && player.stream ? player.stream.renderedSeconds : 0,
       mode: st.mode,
-      track: st.playlist && st.playlist[st.current] ? st.playlist[st.current].name : null,
+      track: (st.playlists && st.playlists[st.active] && st.playlists[st.active].tracks[st.current])
+        ? st.playlists[st.active].tracks[st.current].name : null,
       spans: window.__viz ? window.__viz.spans.length : -1,
       snapshots: window.__viz && window.__viz.snapshots ? window.__viz.snapshots.length : 0,
       analyser: window.__viz && window.__viz._analyser ? true : false,
@@ -168,6 +170,10 @@ def main():
                 break
             time.sleep(0.5)
         page.wait_for_function("() => window.__state.player.positionSeconds > 3", timeout=30000)
+        # streaming architecture: viz spans/snapshots accumulate as the pump
+        # renders ahead of the playhead — wait until the roll has a full-looking
+        # note population before sampling (the check itself stays spans > 100)
+        page.wait_for_function("() => window.__viz && window.__viz.spans.length > 100", timeout=8000)
         page.wait_for_timeout(500)
 
         playing = page.evaluate(JS_CANVAS_AUDIT)

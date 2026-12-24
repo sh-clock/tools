@@ -15,8 +15,8 @@
     <h1>KDT <span>Player</span></h1>
   </div>
   <div class="mode">
-    <button id="modeHw" class="active" aria-pressed="true" title="Byte-identical PlayStation SPU emulation">Hardware</button>
-    <button id="modeModern" aria-pressed="false" title="Same driver, modern float synthesis (no console effects)">Modern</button>
+    <button id="modeHw" class="active" aria-pressed="true">Hardware</button>
+    <button id="modeModern" aria-pressed="false">Modern</button>
   </div>
 </header>
 
@@ -24,12 +24,13 @@
   <section class="col left">
     <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="add files">
       <div class="dz-title">Drop <b>.KDT</b> + <b>.VAB</b></div>
-      <div class="dz-sub">or click to browse</div>
+      <div class="dz-sub">or a lone .VAB · click to browse</div>
       <input type="file" id="fileInput" multiple accept=".kdt,.KDT,.vab,.VAB,.vh,.VH,.vb,.VB" hidden>
     </div>
     <div class="panel">
       <div class="panel-title">Playlist <span class="hint" id="plCount"></span></div>
-      <div id="playlist" class="playlist"><div class="empty">Drop .KDT + .VAB pairs</div></div>
+      <div id="plTabs" class="tabs"></div>
+      <div id="playlist" class="playlist"><div class="empty">Drop .KDT + .VAB pairs or a lone .VAB</div></div>
     </div>
     <div class="panel">
       <div class="panel-title">Layers</div>

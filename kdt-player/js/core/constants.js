@@ -64,6 +64,7 @@ export const MASTER_CLOCK = 33868800;
 
 // Game constants for BGM playback (from sd_call.c)
 export const BGM_VAB_SPU_ADDR = 0x58F50;   // D_800A9FDC[AudioType_MusicKeys]
+export const AMBIENT_VAB_SPU_ADDR = 0x27630; // D_800A9FDC[AudioType_Ambient] (sd_dat.c)
 export const BGM_SEQ_VOL = (40 * 127) >> 7; // 39 — Sd_BgmVolumeSet(40,40) with globalVolumeBgm 127
 export const REVERB_DEPTH_GAME = 20;        // SdUtSetReverbDepth(20,20) → vLOUT/vROUT = 20<<8
 export const MAIN_VOLUME_GAME = 127;        // SdSetMVol(127,127) → regs 0x3F80

@@ -251,3 +251,38 @@ h1 span { color: var(--primary); }
 
 /* focus-visible (Snae app.css base layer) */
 :where(:focus-visible) { outline: 2px solid var(--on-surface); outline-offset: 2px; }
+
+/* ---- playlist tabs ---- */
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.tabs .tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--surface-dim); color: var(--on-surface-variant);
+  border: 1px solid var(--outline-variant); border-radius: 999px;
+  padding: 4px 12px; font: 12px 'Heebo', system-ui, sans-serif; font-weight: 600;
+  cursor: pointer; max-width: 100%;
+}
+.tabs .tab.active { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.tabs .tab .tabname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
+.tabs .tab .tabdel { opacity: .7; font-size: 11px; padding: 0 2px; }
+.tabs .tab .tabdel:hover { opacity: 1; color: var(--error); }
+.tabs .tab.add { padding: 4px 10px; font-weight: 700; }
+
+/* ---- track rename + kind badge ---- */
+.playlist .tname input.rename, .tname input.rename {
+  background: var(--surface-dim); color: var(--on-surface);
+  border: 1px solid var(--primary); border-radius: 8px;
+  font: 13px 'Heebo', system-ui, sans-serif; padding: 2px 6px; width: 100%;
+}
+.tkind {
+  font-style: normal; font-size: 9px; font-weight: 700; letter-spacing: .04em;
+  background: var(--surface-container-highest); color: var(--on-surface-variant);
+  border-radius: 4px; padding: 1px 4px; margin-left: 6px; vertical-align: 1px;
+}
+
+/* ---- vab mode row ---- */
+.layerrow.vabmode { align-items: center; gap: 10px; }
+.layerrow.vabmode select {
+  background: var(--surface-dim); color: var(--on-surface);
+  border: 1px solid var(--outline-variant); border-radius: 8px;
+  padding: 3px 6px; font: 12px 'Heebo', system-ui, sans-serif;
+}

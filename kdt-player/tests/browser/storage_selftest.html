@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>storage.js self-test</title>
+<style>
+  body { font: 13px/1.5 monospace; margin: 2em; }
+  pre { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h3>js/storage.js — IndexedDB self-test</h3>
+<pre id="log"></pre>
+<script type="module">
+// storage_selftest.html — in-browser self-test for js/storage.js.
+//
+// Runs the cases sequentially, mirrors each result into window.__results
+// ({ok, label, detail}) and sets window.__done at the end. The Playwright
+// driver (tests/browser/storage_selftest.py) prints them as PASS/FAIL.
+//
+// Covers: init, bankPut dedup, bankGet 64KB byte-exact round-trip, view
+// compaction, playlist CRUD, delete-on-remove GC (setItems + delete),
+// activePlaylistId, storageEstimate, storageWipe.
+import * as S from '../../js/storage.js';
+
+const results = [];
+window.__results = results;
+window.__done = false;
+
+const logEl = document.getElementById('log');
+const log = (s) => { logEl.textContent += s + '\n'; };
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg || 'assertion failed');
+}
+function eq(a, b, msg) {
+  if (a !== b) throw new Error((msg ? msg + ': ' : '') + String(a) + ' !== ' + String(b));
+}
+async function rejects(fn, msg) {
+  try { await fn(); } catch (e) { return e; }
+  throw new Error(msg || 'expected the call to reject');
+}
+
+async function test(label, fn) {
+  try {
+    const detail = await fn();
+    results.push({ok: true, label, detail: detail === undefined ? '' : String(detail)});
+    log('PASS ' + label);
+  } catch (e) {
+    const detail = (e && e.message) ? e.message : String(e);
+    results.push({ok: false, label, detail});
+    log('FAIL ' + label + ' — ' + detail);
+  }
+}
+
+// deterministic xorshift32 byte stream
+function prng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5;  s >>>= 0;
+    return s & 0xFF;
+  };
+}
+
+let bankA = 0, bankB = 0, bankBig = 0, bankView = 0;
+let pl1 = 0, pl2 = 0;
+
+const main = async () => {
+  await test('S1: storageInit resolves, is idempotent; storageAvailable true', async () => {
+    assert(S.storageAvailable() === true, 'IndexedDB must be available in Chromium');
+    await S.storageInit();
+    await S.storageInit();
+    await S.storageInit();
+  });
+
+  await test('S2: storageWipe + reopen leaves an empty database', async () => {
+    await S.storageWipe();
+    await S.storageInit();
+    eq((await S.bankList()).length, 0, 'bankList() empty');
+    eq((await S.playlistList()).length, 0, 'playlistList() empty');
+    eq(await S.getActivePlaylistId(), null, 'activePlaylistId null');
+  });
+
+  await test('S3: bankPut dedup — identical content -> same id, one list entry', async () => {
+    const bytes = new Uint8Array(2048);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7 + 13) & 0xFF;
+    const id1 = await S.bankPut('SONG1.KDT', 'kdt', bytes);
+    const id2 = await S.bankPut('SONG1.KDT', 'kdt', bytes.slice());  // equal copy
+    const id3 = await S.bankPut('SONG1.KDT', 'kdt', bytes.buffer);   // ArrayBuffer form
+    eq(id1, id2, 'dedup: Uint8Array vs fresh copy');
+    eq(id1, id3, 'dedup: Uint8Array vs ArrayBuffer');
+    const list = await S.bankList();
+    eq(list.length, 1, 'exactly one bank after 3 identical puts');
+    eq(list[0].name, 'SONG1.KDT', 'name');
+    eq(list[0].kind, 'kdt', 'kind');
+    eq(list[0].size, 2048, 'size');
+    assert(!('bytes' in list[0]), 'bankList must not return bytes');
+    bankA = id1;
+    return 'bankId=' + bankA;
+  });
+
+  await test('S4: bankPut — same name/size, different bytes -> distinct id', async () => {
+    bankB = await S.bankPut('SONG1.KDT', 'kdt', new Uint8Array(2048).fill(0xAB));
+    assert(bankB !== bankA, 'different content must not dedup');
+    eq((await S.bankList()).length, 2, 'two banks now');
+  });
+
+  await test('S5: bankGet — 64KB pseudo-random bank round-trips byte-exact', async () => {
+    const rnd = prng(0x12345678);
+    const bytes = new Uint8Array(64 * 1024);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = rnd();
+    bankBig = await S.bankPut('BIG.VAB', 'vab', bytes);
+    const rec = await S.bankGet(bankBig);
+    assert(rec !== null, 'bankGet must return a record');
+    eq(rec.name, 'BIG.VAB', 'name');
+    eq(rec.kind, 'vab', 'kind');
+    assert(rec.bytes instanceof Uint8Array, 'bytes must be a Uint8Array');
+    eq(rec.bytes.length, 65536, 'byte length');
+    eq(rec.bytes.byteOffset, 0, 'byteOffset 0');
+    for (let i = 0; i < bytes.length; i++)
+      if (rec.bytes[i] !== bytes[i])
+        throw new Error('byte mismatch at ' + i + ': ' + rec.bytes[i] + ' != ' + bytes[i]);
+    const e = (await S.bankList()).find((r) => r.id === bankBig);
+    eq(e.size, 65536, 'size field in bankList');
+    return '65536/65536 bytes verified';
+  });
+
+  await test('S6: bankGet unknown id -> null; bankPut rejects a bad kind', async () => {
+    eq(await S.bankGet(999999), null, 'unknown id');
+    await rejects(() => S.bankPut('X', 'midi', new Uint8Array(4)), "kind must be 'kdt'|'vab'");
+  });
+
+  await test('S7: bankPut stores only a subarray view region (no pinned outer buffer)', async () => {
+    const outer = new Uint8Array(4096);
+    for (let i = 0; i < outer.length; i++) outer[i] = (i * 31 + 7) & 0xFF;
+    const view = outer.subarray(1000, 2000);   // byteOffset 1000, length 1000
+    bankView = await S.bankPut('VIEW.KDT', 'kdt', view);
+    const rec = await S.bankGet(bankView);
+    eq(rec.bytes.length, 1000, 'stored length == view length');
+    for (let i = 0; i < view.length; i++)
+      if (rec.bytes[i] !== view[i]) throw new Error('view byte mismatch at ' + i);
+  });
+
+  await test('S8: playlistCreate / Rename / SetItems / Get / List', async () => {
+    pl1 = await S.playlistCreate('Alpha');
+    pl2 = await S.playlistCreate('Beta');
+    assert(typeof pl1 === 'number' && typeof pl2 === 'number' && pl1 !== pl2,
+      'distinct numeric playlist ids');
+    eq((await S.playlistGet(pl1)).items.length, 0, 'new playlist is empty');
+
+    await S.playlistRename(pl2, 'Gamma');
+    eq((await S.playlistGet(pl2)).name, 'Gamma', 'rename applied');
+
+    // Every setItems GCs banks referenced by NO playlist at that moment, so
+    // pl1's first list references BOTH banks: bankB must survive until pl2
+    // references it two calls below.
+    await S.playlistSetItems(pl1, [
+      {kdtBankId: bankA, vabBankId: null, name: 'SONG1'},
+      {kdtBankId: bankB, vabBankId: null, name: 'OTHER (temp)'},
+    ]);
+    await S.playlistSetItems(pl2, [{kdtBankId: bankB, vabBankId: null, name: 'OTHER'}]);
+    // pl1's final list drops bankB — it must survive while pl2 still has it
+    await S.playlistSetItems(pl1, [
+      {kdtBankId: bankA, vabBankId: null, name: 'SONG1'},
+      {kdtBankId: bankA, vabBankId: null, name: 'SONG1 (again)'},
+    ]);
+
+    const got = await S.playlistGet(pl1);
+    eq(got.id, pl1, 'id');
+    eq(got.name, 'Alpha', 'name');
+    eq(got.items.length, 2, 'item count');
+    eq(got.items[0].kdtBankId, bankA, 'item kdtBankId');
+    eq(got.items[0].vabBankId, null, 'item vabBankId');
+    eq(got.items[1].name, 'SONG1 (again)', 'item name');
+
+    const list = await S.playlistList();       // sorted by name
+    eq(list.length, 2, 'playlist count');
+    eq(list[0].name, 'Alpha', 'sorted[0].name');
+    eq(list[0].itemCount, 2, 'Alpha itemCount');
+    eq(list[1].name, 'Gamma', 'sorted[1].name');
+    eq(list[1].itemCount, 1, 'Gamma itemCount');
+
+    // side effect of the setItems calls above: banks referenced by no
+    // playlist (BIG.VAB, VIEW.KDT) were collected; bankA (pl1) and bankB
+    // (still referenced by pl2 after pl1 dropped it) remain
+    const bankIds = (await S.bankList()).map((r) => r.id);
+    assert(!bankIds.includes(bankBig) && !bankIds.includes(bankView),
+      'setItems GC removed the unreferenced banks');
+    assert(bankIds.includes(bankA) && bankIds.includes(bankB),
+      'bankA (pl1) and bankB (kept via pl2) survive');
+    eq(bankIds.length, 2, 'exactly the referenced banks remain');
+  });
+
+  await test('S9: GC via playlistSetItems — unreferenced banks deleted, referenced kept', async () => {
+    // fresh banks referenced by NO playlist (the earlier ones were already
+    // collected by S8's setItems)
+    const junk1 = await S.bankPut('JUNK1.KDT', 'kdt', new Uint8Array(16).fill(1));
+    const junk2 = await S.bankPut('JUNK2.KDT', 'kdt', new Uint8Array(16).fill(2));
+    let ids = (await S.bankList()).map((r) => r.id);
+    assert(ids.includes(junk1) && ids.includes(junk2), 'precondition: unreferenced banks exist');
+    assert(ids.includes(bankA) && ids.includes(bankB), 'precondition: referenced banks exist');
+    await S.playlistSetItems(pl2, [{kdtBankId: bankB, vabBankId: null, name: 'OTHER'}]);
+    ids = (await S.bankList()).map((r) => r.id);
+    assert(!ids.includes(junk1) && !ids.includes(junk2), 'unreferenced banks must be deleted');
+    assert(ids.includes(bankA) && ids.includes(bankB), 'referenced banks must survive');
+    eq(ids.length, 2, 'exactly the referenced banks remain');
+  });
+
+  await test('S10: GC via playlistDelete — 2 banks / 2 playlists, delete one', async () => {
+    // each bank is attached to its playlist BEFORE the next bank is created:
+    // setItems GC deletes banks referenced by no playlist, so an unattached
+    // bank would not survive another playlist's setItems
+    const bankE = await S.bankPut('E.KDT', 'kdt', new Uint8Array([1, 2, 3]));
+    const p3 = await S.playlistCreate('P3');
+    await S.playlistSetItems(p3, [{kdtBankId: bankE, vabBankId: null, name: 'E'}]);
+    const bankF = await S.bankPut('F.KDT', 'kdt', new Uint8Array([4, 5, 6]));
+    const p4 = await S.playlistCreate('P4');
+    await S.playlistSetItems(p4, [{kdtBankId: bankF, vabBankId: null, name: 'F'}]);
+    let ids = (await S.bankList()).map((r) => r.id);
+    assert(ids.includes(bankE) && ids.includes(bankF), 'both banks present pre-delete');
+
+    await S.playlistDelete(p3);
+    ids = (await S.bankList()).map((r) => r.id);
+    assert(!ids.includes(bankE), "p3's bank (E) must be gone after deleting p3");
+    assert(ids.includes(bankF), "p4's bank (F) must remain");
+    assert(ids.includes(bankA) && ids.includes(bankB), 'other playlists\' banks remain');
+    eq(await S.playlistGet(p3), null, 'p3 itself is gone');
+    const g = await S.playlistGet(p4);
+    eq(g.items.length, 1, 'p4 intact');
+    eq(g.items[0].kdtBankId, bankF, 'p4 still references bankF');
+  });
+
+  await test('S11: activePlaylistId set/get, null, cleared on playlist delete', async () => {
+    eq(await S.getActivePlaylistId(), null, 'default null');
+    await S.setActivePlaylistId(pl1);
+    eq(await S.getActivePlaylistId(), pl1, 'round-trip');
+    await S.setActivePlaylistId(null);
+    eq(await S.getActivePlaylistId(), null, 'null round-trip');
+    await S.setActivePlaylistId(pl2);
+    eq(await S.getActivePlaylistId(), pl2, 'set again');
+    await S.playlistDelete(pl2);              // delete the ACTIVE playlist
+    eq(await S.getActivePlaylistId(), null, 'active id cleared with its playlist');
+    await rejects(() => S.setActivePlaylistId('nope'), 'non-number non-null must reject');
+  });
+
+  await test('S12: playlistSetItems rejects invalid items and changes nothing', async () => {
+    await rejects(() => S.playlistSetItems(pl1, [{kdtBankId: 'x', vabBankId: null, name: 'n'}]),
+      'kdtBankId string must reject');
+    await rejects(() => S.playlistSetItems(pl1, [{kdtBankId: null, vabBankId: null}]),
+      'missing name must reject');
+    await rejects(() => S.playlistSetItems(pl1, 'nope'), 'non-array must reject');
+    const got = await S.playlistGet(pl1);
+    eq(got.items.length, 2, 'playlist unchanged after rejected writes');
+  });
+
+  await test('S13: storageEstimate returns numeric usage/quota (best effort)', async () => {
+    const est = await S.storageEstimate();
+    assert(typeof est.usage === 'number' && typeof est.quota === 'number', 'numeric fields');
+    assert(est.quota === 0 || est.quota >= est.usage, 'quota >= usage');
+    return 'usage=' + est.usage + ' quota=' + est.quota;
+  });
+
+  await test('S14: storageWipe empties banks, playlists and kv', async () => {
+    assert((await S.bankList()).length > 0, 'precondition: banks exist');
+    assert((await S.playlistList()).length > 0, 'precondition: playlists exist');
+    await S.storageWipe();
+    await S.storageInit();                    // reopen fresh
+    eq((await S.bankList()).length, 0, 'banks empty');
+    eq((await S.playlistList()).length, 0, 'playlists empty');
+    eq(await S.getActivePlaylistId(), null, 'active id null');
+    eq(await S.playlistGet(pl1), null, 'old playlist id gone');
+    eq(await S.bankGet(bankA), null, 'old bank id gone');
+  });
+
+  await test('S15: database fully usable again after a wipe', async () => {
+    const id = await S.bankPut('AFTER.KDT', 'kdt', new Uint8Array([9, 9, 9]));
+    const pl = await S.playlistCreate('After');
+    await S.playlistSetItems(pl, [{kdtBankId: id, vabBankId: null, name: 'AFTER'}]);
+    const rec = await S.bankGet(id);
+    eq(rec.bytes.length, 3, 'bytes round-trip after wipe');
+    eq((await S.playlistList()).length, 1, 'one playlist after wipe');
+    await S.storageWipe();                    // leave a clean DB behind
+  });
+
+  const passed = results.filter((r) => r.ok).length;
+  log('done: ' + passed + '/' + results.length + ' passed');
+};
+
+main()
+  .then(() => { window.__done = true; })
+  .catch((e) => {
+    results.push({ok: false, label: 'self-test crashed',
+                  detail: (e && e.message) || String(e)});
+    window.__done = true;
+  });
+</script>
+</body>
+</html>

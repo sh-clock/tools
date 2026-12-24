@@ -24,7 +24,11 @@ saturation).
 No game assets are included — bring your own extracted `.KDT` + `.VAB` files
 (extract them from your disc's `SILENT.`/`HILL.` containers with e.g.
 [silentassets](https://github.com/Vatuu/silent-hill-decomp/tree/master/tools/silentassets);
-pairs share a name: `C.KDT` + `C.VAB`).
+pairs share a name: `C.KDT` + `C.VAB`, and any lone `.VAB` (e.g. `MAP302.VAB`
+room ambience) plays standalone. Each retail `.KDT` actually contains two
+concatenated `KDT1` sequences — the second is a truncated byte-identical
+duplicate; the game loads only the first (its `fileSize` in the game's audio
+table ends exactly at the second header), and so does this player.
 
 ## Features
 
@@ -32,16 +36,37 @@ pairs share a name: `C.KDT` + `C.VAB`).
   `.VH`+`.VB` banks are concatenated automatically)
 - **Two engines** — *Hardware* (byte-identical PS1 path) and *Modern* (same
   driver, float32 synthesis, no console effects)
-- **Full-track playback**: every playback is a deterministic offline render of
-  the whole song (until its first loop-back or end, plus the release tail),
-  cached and streamed — so **seeking and scrubbing are instant and exact**, in
-  both engines
+- **Streaming playback** (video-buffer style): audio starts after the first
+  ~2 s chunk (~100 ms) and the renderer stays ahead of the playhead (~18x
+  realtime). **Seeking is instant** — within rendered audio it is a pure buffer
+  jump; beyond the frontier the engine state snapshot closest to the target is
+  restored (byte-exact, see `tests/node/snapshot.test.mjs`) and only the target
+  region is simulated. Both engines behave identically.
+- **Game-accurate looping** — repeat *one* renders past the song's loop point:
+  the seamless, endless in-game loop (the driver rewinds the sequence itself;
+  no replay seam). Repeat *off/all* plays the song once through its loop point
+  plus the release tail.
+- **Standalone VAB playback** (no KDT): drop a lone `.VAB` for the game's
+  ambient path — bank 2 at SPU `0x27630`, the per-file reverb depth from
+  `g_Sd_ReverbDepths`, tones keyed through the game's SFX chain
+  (`Sd_SfxPlay` volume math → `SdVoKeyOn`/`SdUtKeyOnV`). *Room* mode keys the
+  internally-looping VAGs (the drones a room leaves running); *Bank* mode keys
+  every audible tone (24-voice limit, extras dropped as the game drops them).
+  A looping VAG sounds exactly as long as its own ADSR allows — a drone that
+  decays in ~1.2 s does so in-game too (golden-proven); genuinely sustaining
+  tones stream forever under repeat-one.
+- **Multiple playlists** — tabs: add, rename (double-click), delete; tracks
+  persist in browser storage (IndexedDB) and are deleted once no playlist
+  references them
+- **Track renaming** — double-click a track name
 - **Playlist** — click to play, next/prev, shuffle, repeat (off / all / one),
   drag-reorder, remove
 - **Game BGM layers** — per-song channel→layer map from the game code, togglable
   live (playing or paused); *Raw volumes* mode plays the file's own volume data
 - **Live visualization** — piano roll of the whole song from authoritative event
-  timestamps, 24 voice meters from real engine snapshots, spectrum analyzer
+  timestamps, 24 voice meters from real engine snapshots, spectrum analyzer.
+  The piano roll **zooms** (wheel/pinch, drag to pan, double-click resets)
+  while audio keeps playing
 - **Exports** — `.mid` (game or intended timing), `.sf2` (the VAB as a
   SoundFont), and rendered audio: `.wav` / `.flac` / `.mp3` with quality
   settings; **Full track** (default) or the first N seconds

@@ -288,6 +288,151 @@ export class Libsd {
   }
   func_800485C0(idx) { if (this.onAutoKeyOff) this.onAutoKeyOff(idx); }
 
+  // SdUtKeyOnV — smf_snd.c 0x800A0F80 (VERBATIM port; the ambient/SFX key-on
+  // path used by the game's Sd_SfxPlay/radio/sustained room tones).
+  // Quirk kept verbatim: the key-on wait loop passes `spu_ch_tbl[vo] == 1`
+  // (a 0/1 boolean) to SpuGetKeyStatus — with bit 0 the status call returns
+  // -1 (no voice matches) and the loop exits after one iteration; with bit 1
+  // it reads voice 0's status. Identical to the C harness behavior.
+  SdUtKeyOnV(voice, vabid, prog, tone, note, fine, voll, volr) {
+    if (tone >= 0x10 || prog >= 0x80 || note >= 0x80) return -1;
+
+    this.sd_int_flag = true;
+
+    let vo = voice;
+    if ((this.sd_reserved_voice - 1) < vo) vo = -1;
+
+    if (vo !== -1) {
+      const sd_vh = this.vab_h[vabid].vh_addr_4;
+      const sd_vab_prog = sd_vh.vab_prog[prog];
+      const note_value = (note << 8) + fine;
+      const sd_vag_atr = sd_vh.vag_atr[(prog * 16) + tone];
+
+      if (sd_vag_atr.vag === 0) {
+        return -1;                      // verbatim: leaves sd_int_flag set
+      }
+
+      if (note >= sd_vag_atr.min && sd_vag_atr.max >= note) {
+        this.rr_off(vo);
+        do {
+          this._SpuSetKey(0, this.spu_ch_tbl[vo]);
+          var stat = this._SpuGetKeyStatus(this.spu_ch_tbl[vo]);
+        } while (stat !== 2 && stat !== 0);
+
+        // VAG body offset: sum of the size table entries before this VAG
+        const sizesOff = 0x820 + (sd_vh.vab_h.ps << 9);
+        const dv = new DataView(sd_vh.bytes.buffer, sd_vh.bytes.byteOffset);
+        let vag_offset = 0;
+        for (let i = 0; i < sd_vag_atr.vag; i++) {
+          vag_offset += dv.getUint16(sizesOff + i * 2, true);
+        }
+
+        const s_attr = this.s_attr;
+        s_attr.mask = 0x7019F;
+        s_attr.volmode.left = 0;
+        s_attr.volmode.right = 0;
+        vag_offset = vag_offset * 8;
+        s_attr.voice = this.spu_ch_tbl[vo];
+        s_attr.addr = this.vab_h[vabid].vb_start_addr_10 + vag_offset;
+
+        s_attr.adsr1 = sd_vag_atr.adsr1;
+        this.smf_port[vo].adsr1_46 = s_attr.adsr1;
+        s_attr.adsr2 = sd_vag_atr.adsr2;
+        this.smf_port[vo].adsr2_48 = s_attr.adsr2;
+        s_attr.a_mode = !(sd_vag_atr.adsr1 & 0x80) ? 1 : 5;
+        s_attr.loop_addr = s_attr.addr;
+
+        const p = this.smf_port[vo];
+        p.center_1E = sd_vag_atr.center;
+        p.shift_1F = sd_vag_atr.shift;
+        p.bend_min_1D = sd_vag_atr.pbmin;
+        p.bend_max_1C = sd_vag_atr.pbmax;
+        p.vc_0 = vo;
+        p.prog_2 = prog;
+        p.tone_4 = tone;
+        p.note_6 = note_value >> 8;
+        p.midi_ch_3 = 0x20;
+        p.stat_16 = 1;
+        p.pvol_10 = sd_vab_prog.mvol;
+        p.ppan_12 = sd_vab_prog.mpan;
+        p.tvol_11 = sd_vag_atr.vol;
+        p.tpan_13 = sd_vag_atr.pan;
+        p.vab_id_52 = vabid;
+
+        let pan = (u8(this.vab_h[vabid].mpan_1B) + p.ppan_12 + p.tpan_13) - 0x80;
+        if (pan < 0) pan = 0;
+        if (pan > 0x7F) pan = 0x7F;
+        p.pan_14 = pan;
+
+        let master_vol_temp = u8(this.vab_h[vabid].mvol_18);
+        master_vol_temp = ((master_vol_temp * p.pvol_10) * p.tvol_11) >> 7;
+
+        const volume_scale = 2;
+        let l_vol, r_vol;
+        if (pan >= 0x40) {
+          r_vol = master_vol_temp;
+          l_vol = ((0x40 - (pan & 0x3F)) * (r_vol * volume_scale)) >> 7;
+        } else {
+          l_vol = master_vol_temp;
+          r_vol = pan;
+          r_vol = (r_vol * (l_vol * volume_scale)) >> 7;
+        }
+
+        const master_vol_byte = this.vab_h[vabid].mvol_18;
+        l_vol = (l_vol * master_vol_byte) >> 7;
+        p.l_vol_C = (l_vol * voll) >> 7;
+        r_vol = (r_vol * master_vol_byte) >> 7;
+        p.r_vol_E = (r_vol * volr) >> 7;
+
+        if (this.sd_mono_st_flag) {
+          l_vol = (p.l_vol_C + p.r_vol_E) >> 1;
+          p.r_vol_E = l_vol;
+          p.l_vol_C = l_vol;
+        }
+
+        s_attr.volume.left = p.l_vol_C;
+        s_attr.volume.right = p.r_vol_E;
+        s_attr.pitch = this.Note2Pitch(note, fine, sd_vag_atr.center, sd_vag_atr.shift);
+
+        do {
+          this._SpuSetKeyOnWithAttr(s_attr);
+        } while (this._SpuGetKeyStatus(this.spu_ch_tbl[vo] === 1 ? 1 : 0) === 0);
+
+        if (sd_vag_atr.mode & (1 << 2)) {
+          this._SpuSetReverbVoice(true, this.spu_ch_tbl[vo]);
+        } else {
+          this._SpuSetReverbVoice(false, this.spu_ch_tbl[vo]);
+        }
+      } else {
+        vo = -1;
+      }
+    }
+
+    this.sd_int_flag = false;
+    return vo;
+  }
+
+  // SdUtKeyOffV — smf_snd.c 0x800A18F4 (VERBATIM; ADSR-release key-off).
+  SdUtKeyOffV(vo) {
+    this.sd_int_flag = true;
+    if (this.smf_port[vo].stat_16 !== 0 && this.smf_port[vo].midi_ch_3 === 32) {
+      const port = this.spu_ch_tbl[vo];
+      this.smf_port[vo].stat_16 = 0;
+      this.smf_port[vo].note_6 = 0;
+      this.adsr_set(vo, this.smf_port[vo]);
+      this._SpuSetKey(0, this.spu_ch_tbl[vo]);
+      do {
+        this.adsr_set(vo, this.smf_port[vo]);
+        this._SpuSetKey(0, port);
+        var stat = this._SpuGetKeyStatus(port);
+      } while (stat !== 2 && stat !== 0);
+      this.sd_int_flag = false;
+      return 0;
+    }
+    this.sd_int_flag = false;
+    return -1;
+  }
+
   // =====================================================================
   // smf_snd.c
   // =====================================================================

@@ -26,7 +26,7 @@ import { Libsd, VabHdr } from './libsd.js';
 import { LayerConfig } from './layers.js';
 import {
   SYSCLK_PER_SEQ_TICK, SYSCLK_PER_SAMPLE, MASTER_CLOCK,
-  BGM_VAB_SPU_ADDR, BGM_SEQ_VOL, REVERB_DEPTH_GAME, MAIN_VOLUME_GAME,
+  BGM_VAB_SPU_ADDR, AMBIENT_VAB_SPU_ADDR, BGM_SEQ_VOL, REVERB_DEPTH_GAME, MAIN_VOLUME_GAME,
   SEQ_PLAY, SEQ_END,
 } from './constants.js';
 
@@ -105,7 +105,70 @@ export class KdtEngine {
     this.playing = true;
   }
 
+  /** Standalone-VAB ambient load (no sequence): the game's Sd_VabLoad path for
+   *  AudioType_Ambient (bank 2 at D_800A9FDC[2]) + Sd_SfxPlay full-volume key-ons
+   *  (SdUtKeyOnV). `plan` comes from vabplay.vabKeyOnPlan. After this, only the
+   *  RCNT2 timeline runs (tick()); the voice state drives everything. */
+  loadVab(vabBytes, plan) {
+    this._kdtBytes = null;
+    this._vabBytes = vabBytes;
+    // --- SD_Init + SD_InitStruct (identical to load()) ---
+    this.libsd.SdInit();
+    this.libsd.SdSetTickMode(1);
+    this.libsd.SdSetStereo();
+    this.libsd.SdSetReservedVoice(24);
+    this.libsd.SdSetAutoKeyOffMode(0);
+    this.libsd.SdUtSetReverbType(1);
+    this.libspu.SpuClearReverbWorkArea(1);
+    this.libspu.SpuSetReverb(1);
+    this.libspu.SpuSetTransferMode(0);
+    this.libsd.SdUtSetReverbDepth(REVERB_DEPTH_GAME, REVERB_DEPTH_GAME);
+    this.libsd.SdSetMVol(MAIN_VOLUME_GAME, MAIN_VOLUME_GAME);
+    // --- ambient load: bank 2 at the game's fixed address ---
+    const vabId = this.libsd.SdVabOpenHeadSticky(vabBytes, 2, AMBIENT_VAB_SPU_ADDR);
+    if (vabId < 0) throw new Error('SdVabOpenHeadSticky failed (not a VAB?)');
+    const vh = VabHdr.read(vabBytes, 0);
+    const vhSize = 0xA20 + vh.ps * 0x200;
+    if (this.libsd.SdVabTransBody(vabBytes.subarray(vhSize), vabId) < 0) {
+      throw new Error('SdVabTransBody failed');
+    }
+    // reverb depth: the ambient task sets it when it differs (sd_call.c)
+    if (plan.reverbDepth !== REVERB_DEPTH_GAME) {
+      this.libsd.SdUtSetReverbDepth(plan.reverbDepth, plan.reverbDepth);
+    }
+    // key-ons at t=0 (Sd_SfxPlay full-volume chain: vol arg 0 → 127/127).
+    // Viz events mirror the sequence path (smf_io key_on → onNoteOn): each
+    // key-on is a note-on at t=0 on display channel 0; the port's actual
+    // played note is k.note (clamped center) — same value the SPU sounds.
+    for (const k of plan.keyOns) {
+      const r = this.libsd.SdUtKeyOnV(k.voice, 2, k.prog, k.tone, k.note, 0, 127, 127);
+      if (r !== -1) {
+        const p = this.libsd.smf_port[k.voice];
+        this._events.push({
+          t: 'on', vo: k.voice, note: p.note_6, chan: 0,
+          vel: 0, volL: p.l_vol_C, volR: p.r_vol_E, time: 0,
+        });
+      }
+    }
+    this.slot = -1;
+    this.tick_n = 0;
+    this.timer_sync = 0;
+    this._lastLayerVol.fill(-1);
+    this._looped = false;
+    this._locBefore = null;
+    this.playing = true;
+  }
+
   stop() {
+    if (this.slot === -1) {
+      // VAB track (no sequence): release-path key-off of every live port,
+      // mirroring SdSeqStop's sound_seq_off semantics for songs.
+      for (let vo = 0; vo < 24; vo++) {
+        if (this.libsd.smf_port[vo].stat_16 !== 0) this.libsd.SdUtKeyOffV(vo);
+      }
+      this.playing = false;
+      return;
+    }
     this.libsd.SdSeqStop(this.slot);
     this.playing = false;
   }
