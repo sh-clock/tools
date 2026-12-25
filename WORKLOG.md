@@ -2929,3 +2929,82 @@ BRANCH parallel-session9 (NOT merged — documented technique for future use):
   the 50-test byte-exactness suite (tests/node on that branch) is the safety net.
 
 STATE: main is the canonical player. All directives verified complete on main.
+
+### SESSION 10 (2026-12-25) — HW-path fixed-interval hiss: root cause found and fixed (reverb preset)
+
+USER REPORT: "hissing in a fixed interval" on the HW path (not the modern path) with
+"this vab+kdt and another one" — the uploaded Z.KDT+Z.VAB (byte-identical to the corpus
+Z) and B2. Investigation honored ACCURACY ABOVE ALL: establish whether the hiss is a JS
+divergence from the golden, a harness artifact, or game-accurate behavior.
+
+DIAGNOSIS (every step live-proven, scripts in my-project/scripts/):
+- Reproduced: HF bursts ~93 ms long every ~232 ms in the JS HW render AND the C harness
+  golden (byte-identical to each other through the song body) — NOT present in the
+  modern render. So the JS was faithful to the reference; the reference itself hissed.
+- Muting voices (singles, VAG-sharing groups, all 24) and disabling reverb master/send
+  left the bursts intact: the hiss came from the reverb OUTPUT path, not voices.
+- Probed the reverb: with everything muted, _processReverb still produced the entire
+  signal; nonzero reads clustered in ~150 ms windows repeating every ~220 ms — the
+  sweep period of reverb_current_address from base 0x3ECA0 to the RAM top 0x3FFFF
+  (4959 halfwords / 22050 Hz = 225 ms) at the 22.05 kHz reverb rate.
+- Traced the reads: the FB_B read (MIX_DEST_B - FB_SRC_B) computed 0 - 0x5B = 0xFFA5
+  (negative), whose u16-fold in ReverbMemoryAddress (current + 0x3FE94 >= 0x40000 ->
+  += base) landed BELOW the reverb base at 0x3D7D4..0x3EB34 (bytes 0x7AFA8..0x7D668) —
+  reading Z.VAB/B2.VAB tail ADPCM bytes as reverb feedback audio = the periodic hiss.
+  Corpus scan: VABs whose BGM-slot tail reached the window = B2, G, L, MAP000, N, S, Z
+  (the user's two files among them; C/T/B end below it, ambient banks use slot 2).
+
+ROOT CAUSE: the mode-1 (ROOM) reverb PRESET was wrong in BOTH the C harness shim
+(libspu_shim.c sh_rev_mode1) and the JS (libspu.js REVERB_PRESET_ROOM): indices 24-29
+were shifted two registers left (dLDIFF/dRDIFF=0x01B4/0x0136, mLAPF1/mRAPF1=0x00B8/
+0x005C, mLAPF2/mRAPF2=0/0). The shim's source note claimed "SH1 _spu_rev_param mode 1
+verified vs nocash Space small" — but the game's smf_tables.h _spu_rev_param table is
+DEAD data (zero users in src/ — the runtime path is PsyQ libspu's SpuSetReverbModeParam
+with its OWN internal table), and its mode-1 row is missing the dLDIFF/dRDIFF zero pair
+(modes 2-9 all match nocash exactly; only mode 1 is transcribed short — precisely the
+row the shim copied). With MIX_DEST_B (mLAPF2) = 0, the APF2 feedback read folded
+negative -> below-base reads into sample data.
+
+CORRECT PRESET (three independent sources agree — nocash psx-spx "Room (size=26C0h
+bytes)", ipatix lv2-psx-reverb "Room" (SPU mem 0x26C0 = sd_reverb_area_size[1]), and
+the PsyQ psyq_spu_reverb_registers_t field order via the FFT decomp's byte-exact
+reconstruction): indices 24-31 = dLDIFF=0, dRDIFF=0, mLAPF1=0x01B4, mRAPF1=0x0136,
+mLAPF2=0x00B8, mRAPF2=0x005C, vLIN=0x8000, vRIN=0x8000. With it, FB_A=+0x137 and
+FB_B=+0x5D (both positive — the intended feedback reads); the game only ever uses mode
+1 and never writes custom reverb mode registers (replay_reverb_set is depth-only and
+provably dead: seq_reverb_depth_536 is only ever 0).
+
+FIX (no hacks — a hardware-accuracy correction):
+- tests/harness/libspu_shim.c sh_rev_mode1 and js/core/libspu.js REVERB_PRESET_ROOM
+  corrected to the canonical PsyQ Room preset (both carry the full evidence trail).
+- ALL goldens regenerated (the reverb change affects every reverb-bearing render;
+  B2_full_authored is byte-identical before/after — in authored mode the KDT's own CC7
+  data silences the channels carrying reverb-enabled tones, so reverb input is zero —
+  verified by manual regeneration + cmp).
+- New regression test tests/node/reverbPreset.test.mjs: (1) JS preset == canonical 32
+  values; (2) C shim array == canonical (parsed from source); (3) APF feedback offsets
+  never negative (fails on the old preset by construction); (4) LIVE guard on Z + B2:
+  no output-relevant reverb read below the work-area base (allows ONLY the
+  (IIR_DEST_B=0, -1) Mednafen quirk read — DuckStation hardware-confirmed negative
+  offsets land below base; with the Room preset that read is provably harmless: the
+  contaminated IIR_B is written at offset 0, whose only readers are IIR_SRC_B (the
+  same closed loop) and ACC_SRC_C/D with coefficients vCOMB3/vCOMB4=0).
+
+VERIFICATION (all at HEAD after the fix):
+- Hiss gone: Z golden HF 8-16 kHz max 79.8 -> 55.0 dB, zero periodic bursts (was
+  571 groups at 232 ms); B2 bursts now irregular musical transients (median interval
+  1.44 s, no 232 ms periodicity); JS HW vs modern comparison clean except the natural
+  decaying release tail.
+- Byte identity JS <-> C (game-code harness): compare --all 40/40, compare --extra
+  9/9 (durations shifted slightly with the correct reverb decay: B2_full 83.0->83.1 s,
+  MAP302_amb 17.03->17.2 s — both sides agree exactly).
+- Full battery: stress corpus 40/40 both modes, modernEngine ALL, ambientTables ALL,
+  midi 4450, driverCheck PASS, sf2 ALL, flac 491, mp3 48, browser E2E ALL PASS,
+  visual_audit 31/31, reverbPreset PASS (Z + B2).
+
+HW ACCURACY NOTE: this closes a real divergence from the actual PlayStation that was
+invisible to byte-identity testing (both sides of the comparison shared the wrong
+preset). The modern path never hissed because it has no PS1 reverb network by design.
+The DuckStation hardware-confirmed negative-offset/below-base behavior is preserved
+verbatim in spu.js/sh_spu.c (the hiss was our wrong PRESET, not the emulator address
+math, which matches DuckStation exactly).

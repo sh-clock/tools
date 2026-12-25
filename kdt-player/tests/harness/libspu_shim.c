@@ -15,12 +15,25 @@
 
 extern ShSpu g_spu;
 
-/* ---- reverb presets: SH1 _spu_rev_param mode 1 (ROOM) — verified vs nocash Space small */
+/* ---- reverb preset: PsyQ libspu mode 1 (ROOM), the values the retail game
+ * actually receives from SpuSetReverbModeParam inside PsyQ libspu (the game's
+ * own smf_tables.h _spu_rev_param copy is DEAD data — zero users — and its
+ * mode-1 row is missing the dLDIFF/dRDIFF zero pair, shifting indices 24-29).
+ * Register order = 1F801DC0h..1F801DFEh (dAPF1..vRIN). Verified identical in
+ * nocash psx-spx "Room (size=26C0h bytes)" and ipatix lv2-psx-reverb "Room"
+ * (SPU mem 0x26C0 = sd_reverb_area_size[1]); every other mode of the game's
+ * dead table matches nocash exactly, only mode 1 was transcribed short.
+ * Indices 24-31: dLDIFF=0, dRDIFF=0, mLAPF1=0x01B4, mRAPF1=0x0136,
+ * mLAPF2=0x00B8, mRAPF2=0x005C, vLIN=0x8000, vRIN=0x8000. The previous
+ * values had 24-29 shifted two places left: MIX_DEST_B (mLAPF2) was 0, so the
+ * APF2 feedback read (mLAPF2-dAPF2 = 0-0x5B) folded negative and landed BELOW
+ * the reverb base in VAB sample data — a periodic hiss (~225 ms, the work-area
+ * sweep period) whenever the loaded VAB's tail reached the read window. */
 static const u16 sh_rev_mode1[32] = {
     0x007D, 0x005B, 0x6D80, 0x54B8, 0xBED0, 0x0000, 0x0000, 0xBA80,
     0x5800, 0x5300, 0x04D6, 0x0333, 0x03F0, 0x0227, 0x0374, 0x01EF,
     0x0334, 0x01B5, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-    0x01B4, 0x0136, 0x00B8, 0x005C, 0x0000, 0x0000, 0x8000, 0x8000
+    0x0000, 0x0000, 0x01B4, 0x0136, 0x00B8, 0x005C, 0x8000, 0x8000
 };
 static const long sh_rev_startaddr[10] = {
     0xfffe, 0xfb28, 0xfc18, 0xf6f8, 0xf204, 0xea44, 0xe128, 0xcff8, 0xcff8, 0xf880
