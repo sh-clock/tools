@@ -19,18 +19,22 @@ import { SPU_COMMON_MVOLL, SPU_COMMON_MVOLR, SPU_COMMON_MVOLMODEL, SPU_COMMON_MV
          KEYSTATUS } from './constants.js';
 
 // PsyQ libspu mode 1 (ROOM) preset — the values the retail game actually
-// receives from SpuSetReverbModeParam inside PsyQ libspu. Register order =
-// 1F801DC0h..1F801DFEh (dAPF1..vRIN). Verified identical in nocash psx-spx
-// "Room (size=26C0h bytes)" and ipatix lv2-psx-reverb "Room" (SPU mem 0x26C0
-// = sd_reverb_area_size[1]). The game's own smf_tables.h _spu_rev_param copy
-// is DEAD data (zero users) and its mode-1 row is missing the dLDIFF/dRDIFF
-// zero pair, shifting indices 24-29 — do NOT copy it. Indices 24-31:
-// dLDIFF=0, dRDIFF=0, mLAPF1=0x01B4, mRAPF1=0x0136, mLAPF2=0x00B8,
-// mRAPF2=0x005C, vLIN=0x8000, vRIN=0x8000. (The previous version had 24-29
-// shifted two left: MIX_DEST_B=0 made the APF2 feedback read
-// (mLAPF2-dAPF2=0-0x5B) fold negative and land BELOW the reverb base in VAB
-// sample data — a ~225 ms periodic hiss whenever the loaded VAB's tail
-// reached the read window; fixed together with the C harness shim.)
+// receives. Register order = 1F801DC0h..1F801DFEh (dAPF1..vRIN). Four
+// independent sources agree exactly: nocash psx-spx "Room (size=26C0h
+// bytes)", ipatix lv2-psx-reverb "Room" (SPU mem 0x26C0 =
+// sd_reverb_area_size[1]), the FFT decomp's PsyQ struct layout, and the
+// game's OWN smf_tables.h _spu_rev_param table — which is the LIVE libspu
+// table (the linked-in s_srmp.o relocates against it; its mode-1 entry is a
+// 17-word [u32 mask][32 u16 registers] record containing exactly these
+// values). Indices 24-31: dLDIFF=0, dRDIFF=0, mLAPF1=0x01B4, mRAPF1=0x0136,
+// mLAPF2=0x00B8, mRAPF2=0x005C, vLIN=0x8000, vRIN=0x8000. (The previous
+// version's values were a local transcription slip — one zero word dropped
+// while hand-copying the game table, shifting indices 24-29 two left:
+// MIX_DEST_B=0 made the APF2 feedback read (mLAPF2-dAPF2=0-0x5B) fold
+// negative and land BELOW the reverb base in VAB sample data — a ~225 ms
+// periodic hiss (the work-area sweep period) whenever bank bytes (the
+// loaded VAB's tail or residue from a previously loaded bank) reached the
+// read window; fixed together with the C harness shim.)
 export const REVERB_PRESET_ROOM = Uint16Array.from([
   0x007D, 0x005B, 0x6D80, 0x54B8, 0xBED0, 0x0000, 0x0000, 0xBA80,
   0x5800, 0x5300, 0x04D6, 0x0333, 0x03F0, 0x0227, 0x0374, 0x01EF,

@@ -3,8 +3,10 @@
  *   pitch → raw; WDSA/LSAX → byte>>3; ADSR AR/DR/SL/SR/RR decompose into regs FIRST,
  *   then raw ADSR1/ADSR2 writes OVERWRITE them; volume reg = value & 0x7FFF | volmode.
  * - SpuSetKey/SpuGetKeyStatus: verified vs FFT + lain + rage-racer decomps.
- * - SpuSetReverbModeParam: mode preset from SH1's own _spu_rev_param (smf_tables.h),
- *   base from old libspu _spu_rev_startaddr (lain decomp); depth → vLOUT/vROUT.
+ * - SpuSetReverbModeParam: mode preset = the canonical PsyQ Room values (the
+ *   game's live _spu_rev_param mode-1 entry, nocash psx-spx, ipatix — see the
+ *   sh_rev_mode1 comment below); base from old libspu _spu_rev_startaddr
+ *   (lain decomp); depth → vLOUT/vROUT.
  * - SpuClearReverbWorkArea: from ps2sdk s_crwa.c semantics (clear 8*workareasize bytes
  *   ending at SpuGetReverbEndAddr()=0x7FFFF, halfword start = (EndAddr - m) >> 1). */
 #include "psyq/libspu.h"
@@ -15,20 +17,25 @@
 
 extern ShSpu g_spu;
 
-/* ---- reverb preset: PsyQ libspu mode 1 (ROOM), the values the retail game
- * actually receives from SpuSetReverbModeParam inside PsyQ libspu (the game's
- * own smf_tables.h _spu_rev_param copy is DEAD data — zero users — and its
- * mode-1 row is missing the dLDIFF/dRDIFF zero pair, shifting indices 24-29).
- * Register order = 1F801DC0h..1F801DFEh (dAPF1..vRIN). Verified identical in
- * nocash psx-spx "Room (size=26C0h bytes)" and ipatix lv2-psx-reverb "Room"
- * (SPU mem 0x26C0 = sd_reverb_area_size[1]); every other mode of the game's
- * dead table matches nocash exactly, only mode 1 was transcribed short.
- * Indices 24-31: dLDIFF=0, dRDIFF=0, mLAPF1=0x01B4, mRAPF1=0x0136,
- * mLAPF2=0x00B8, mRAPF2=0x005C, vLIN=0x8000, vRIN=0x8000. The previous
- * values had 24-29 shifted two places left: MIX_DEST_B (mLAPF2) was 0, so the
- * APF2 feedback read (mLAPF2-dAPF2 = 0-0x5B) folded negative and landed BELOW
- * the reverb base in VAB sample data — a periodic hiss (~225 ms, the work-area
- * sweep period) whenever the loaded VAB's tail reached the read window. */
+/* ---- reverb preset: PsyQ libspu mode 1 (ROOM) — the values the retail game
+ * actually receives. The game's smf_tables.h _spu_rev_param IS this table:
+ * the linked-in PsyQ libspu object s_srmp.o (SpuSetReverbModeParam) has
+ * relocations against it and no lib/ object defines it, so the linker binds
+ * the driver's reads to this very table. Its mode-1 entry is a 17-word
+ * [u32 mask][32 u16 registers] record whose 32 register values are EXACTLY
+ * the canonical PsyQ Room preset below (verified against the disassembly and
+ * against nocash psx-spx "Room (size=26C0h bytes)" and ipatix lv2-psx-reverb
+ * "Room", SPU mem 0x26C0 = sd_reverb_area_size[1]; register order =
+ * 1F801DC0h..1F801DFEh, dAPF1..vRIN). Indices 24-31: dLDIFF=0, dRDIFF=0,
+ * mLAPF1=0x01B4, mRAPF1=0x0136, mLAPF2=0x00B8, mRAPF2=0x005C, vLIN=0x8000,
+ * vRIN=0x8000. The previous values in THIS FILE were a local transcription
+ * slip (one 0x00000000 word dropped from the five-word zero run while
+ * hand-copying the table, shifting indices 24-29 two places left):
+ * MIX_DEST_B (mLAPF2) was 0, so the APF2 feedback read (mLAPF2-dAPF2 =
+ * 0-0x5B) folded negative and landed BELOW the reverb base in VAB sample
+ * data — a periodic hiss (~225 ms, the work-area sweep period) whenever the
+ * loaded VAB's tail (or residual bytes from a previously loaded bank)
+ * reached the read window. */
 static const u16 sh_rev_mode1[32] = {
     0x007D, 0x005B, 0x6D80, 0x54B8, 0xBED0, 0x0000, 0x0000, 0xBA80,
     0x5800, 0x5300, 0x04D6, 0x0333, 0x03F0, 0x0227, 0x0374, 0x01EF,

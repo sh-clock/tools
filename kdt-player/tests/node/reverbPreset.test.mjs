@@ -1,12 +1,14 @@
 // reverbPreset.test.mjs — guards the PsyQ Room reverb preset (mode 1) against
-// regression. Session-10 root cause: indices 24-29 of the preset were shifted
-// two registers left (the game's DEAD smf_tables.h _spu_rev_param row is
-// missing the dLDIFF/dRDIFF zero pair and must NOT be copied). MIX_DEST_B
-// (mLAPF2) was 0, so the APF2 feedback read (mLAPF2-dAPF2 = 0-0x5B) folded
-// negative and landed BELOW the reverb work-area base — inside VAB sample
-// data whenever the loaded bank's tail reached the read window (Z, B2, G, L,
-// N, S, MAP000 in the corpus) — producing a ~225 ms periodic hiss (the reverb
-// current-address sweep period from base 0x3ECA0 to the RAM top 0x3FFFF).
+// regression. Session-10 root cause: indices 24-29 of the preset in OUR code
+// were shifted two registers left (a local transcription slip — one zero word
+// dropped while hand-copying the game's _spu_rev_param table into the harness
+// back in session 6). MIX_DEST_B (mLAPF2) was 0, so the APF2 feedback read
+// (mLAPF2-dAPF2 = 0-0x5B) folded negative and landed BELOW the reverb
+// work-area base — inside VAB sample data whenever bank bytes (the loaded
+// VAB's tail, e.g. Z, or residue from a previously loaded bank, e.g. B2 in a
+// browser session) reached the read window — producing a ~225 ms periodic
+// hiss (the reverb current-address sweep period from base 0x3ECA0 to the RAM
+// top 0x3FFFF at 22050 Hz).
 //
 // Checks:
 //  1. js/core/libspu.js REVERB_PRESET_ROOM == the canonical PsyQ Room preset
@@ -32,7 +34,11 @@ const UP = process.env.KDT_UPLOAD_DIR ? resolve(process.env.KDT_UPLOAD_DIR) : re
 // dAPF1, dAPF2, vIIR, vCOMB1-4, vWALL, vAPF1, vAPF2, mLSAME, mRSAME,
 // mLCOMB1, mRCOMB1, mLCOMB2, mRCOMB2, dLSAME, dRSAME, mLDIFF, mRDIFF,
 // mLCOMB3, mRCOMB3, mLCOMB4, mRCOMB4, dLDIFF, dRDIFF, mLAPF1, mRAPF1,
-// mLAPF2, mRAPF2, vLIN, vRIN
+// mLAPF2, mRAPF2, vLIN, vRIN. Four independent sources agree exactly:
+// nocash psx-spx "Room (size=26C0h bytes)", ipatix lv2-psx-reverb "Room",
+// the FFT decomp's PsyQ struct, and the game's own _spu_rev_param mode-1
+// entry (the LIVE libspu table — s_srmp.o relocates against it; 17-word
+// [u32 mask][32 u16 registers] entries).
 const CANONICAL = [
   0x007D, 0x005B, 0x6D80, 0x54B8, 0xBED0, 0x0000, 0x0000, 0xBA80,
   0x5800, 0x5300, 0x04D6, 0x0333, 0x03F0, 0x0227, 0x0374, 0x01EF,

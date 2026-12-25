@@ -106,6 +106,11 @@ These were all verified against real game data on 2026-12-21:
      ever uses mask 0x6019F with raw ADSR1/2 or rr_off(0,0) — a_mode is dead code).
    - Reverb: game uses SdUtSetReverbType(1) = SPU_REV_MODE_ROOM. Preset (from SH1's own
      `_spu_rev_param` table in smf_tables.h, matches nocash "Space small"):
+     *** SUPERSEDED (session 10): the values below were OUR transcription slip (one zero
+     word dropped while hand-copying — indices 24-29 shifted two left; the game's table
+     is CORRECT and the real preset has dLDIFF=0 dRDIFF=0 mLAPF1=0x01B4 mRAPF1=0x0136
+     mLAPF2=0x00B8 mRAPF2=0x005C. The wrong values caused the fixed-interval hiss —
+     see the session 10 entry. Do NOT re-copy from this paragraph. ***
      dAPF1=0x007D dAPF2=0x005B vIIR=0x6D80 vCOMB1=0x54B8 vCOMB2=0xBED0 vCOMB3=0 vCOMB4=0
      vWALL=0xBA80 vAPF1=0x5800 vAPF2=0x5300 mLSAME=0x04D6 mRSAME=0x0333 mLCOMB1=0x03F0
      mRCOMB1=0x0227 mLCOMB2=0x0374 mRCOMB2=0x01EF dLSAME=0x0334 dRSAME=0x01B5 mLDIFF=0
@@ -3008,3 +3013,58 @@ preset). The modern path never hissed because it has no PS1 reverb network by de
 The DuckStation hardware-confirmed negative-offset/below-base behavior is preserved
 verbatim in spu.js/sh_spu.c (the hiss was our wrong PRESET, not the emulator address
 math, which matches DuckStation exactly).
+
+### SESSION 10 — AUDIT ROUND 1 (agents A + C; B transport failed, retried) + fixes
+
+AGENT A (accuracy, all sources re-derived independently): ALL VALUE-LEVEL CHECKS PASS —
+the corrected preset matches nocash psx-spx "Room", ipatix lv2-psx-reverb "Room", the
+FFT decomp PsyQ struct order, AND (new evidence) the game's OWN _spu_rev_param mode-1
+entry, byte-identically. CRITICAL NEW FACT that CORRECTS my session-10 narrative:
+- _spu_rev_param is NOT dead data: the linked-in PsyQ libspu object s_srmp.o
+  (SpuSetReverbModeParam, retail 0x800A251C) has relocations against it and no lib/
+  object defines it — the linker binds the driver to this table; the retail symbol is
+  _spu_rev_param = 0x800B1478. It IS the live libspu table.
+- The game's mode-1 entry is COMPLETE and CORRECT: 17-word [u32 mask][32 u16 registers]
+  records; mode-1 registers (words 18-33) = exactly our corrected values. The
+  "missing dLDIFF/dRDIFF pair" claim was wrong — the truncation was OUR OWN session-6
+  transcription slip (one 0x00000000 word dropped from the five-word zero run while
+  hand-copying), which the old shim comment then rationalized as "verified vs nocash
+  Space small" (no such nocash preset; the values are "Room").
+- Register-order mapping verified 1:1 by index across spu.js REV, swanstation spu.h,
+  PsyQ psyq_spu_reverb_registers_t, and nocash 1F801DC0h..1F801DFEh.
+- Mode-1-only + no custom reverb register writes re-verified (SdUtSetReverbType's only
+  caller is SD_InitStruct; replay_reverb_set depth-only and dead).
+FIXED THIS ROUND (comment corrections — the audio fix was already correct): both preset
+comments + the test comment + the stale libspu_shim.c header rewritten to the true
+provenance (the game's table confirms the values; the slip was ours); WORKLOG session-6
+entry now carries a SUPERSEDED warning pointing at session 10.
+
+AGENT C (tests/battery): VERDICT PASS — the battery genuinely protects the fix:
+- Revert test: the old preset FAILS the new test (assertion 1), and with assertions 1-3
+  softened the LIVE GUARD independently fails: Z 198450/1323000 output-relevant
+  below-base reads — including a THIRD read the commit message missed (old-preset
+  right-channel FB_A at mRAPF1-dAPF1 = 0x005C-0x007D = -0x21 also folded negative).
+- Different fold magnitudes (MIX_DEST_B=0x0010/0x0002) also caught — the guard bans the
+  pattern, not the historic constants.
+- The benign (IIR_DEST_B=0,-1) carve-out is load-bearing: with the FIXED preset those
+  reads return real VAB data (24318 nonzero, max 32735, window [0x7B27E,0x7D93C]) — a
+  blanket below-base ban would false-fail; the isolation proof was re-verified (only
+  readers of the offset-0 cell: IIR_SRC_B closed loop + ACC_SRC_C/D with vCOMB3/4=0).
+- Goldens: all 49 regenerated after the 05:44 build; the harness binary is byte-
+  reproducible from committed source (rebuilt = md5-identical) and re-renders the
+  goldens byte-identically. B2_full_authored invariance verified legitimate: reverb IS
+  wired in authored mode (forced input changes the output) but the authored CC7 zeroes
+  the reverb-carrying channels — reverb input is EXACTLY 0 in authored mode (0/882000
+  nonzero frames over 20 s) vs 802278/882000 in layer mode.
+- compare.js length equality negatively tested (-1/+1/empty doctored goldens all FAIL).
+- Follow-ups applied: kdt_ref_asan + kdt_ref_dbg rebuilt (were stale, embedding the old
+  preset); no other code/doc dependency on the old values (grep).
+- NUANCE recorded: in a FRESH single-bank render only Z's VAB tail (ends 0x7BD10)
+  actually reaches the below-base window [0x7AFA8,0x7D940); B2's body ends 0x7A790,
+  2072 bytes short — B2 (and G/L/N/S/MAP000) hissed in BROWSER sessions via residual
+  SPU RAM from previously loaded banks (the player keeps one persistent SPU RAM across
+  tracks, exactly like the real console). The guard fires regardless (it bans the read
+  pattern, not the data presence).
+
+Battery after the comment fixes + rebuilds: compare --all 40/40, --extra 9/9,
+reverbPreset PASS, binary reproduces the committed goldens byte-identically.
