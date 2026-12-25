@@ -3068,3 +3068,37 @@ AGENT C (tests/battery): VERDICT PASS — the battery genuinely protects the fix
 
 Battery after the comment fixes + rebuilds: compare --all 40/40, --extra 9/9,
 reverbPreset PASS, binary reproduces the committed goldens byte-identically.
+
+### SESSION 10 — AUDIT AGENT B (retry; mechanism) — ALL PASS, fix sound and complete
+
+Independent live reproduction at HEAD 3a79696 (scratch in /tmp/auditB; the old-preset
+copy verified byte-identical to the true pre-fix preset via git show c4fe02a~1):
+- Task 1 PASS: old preset → 198,450 bad below-base reads in 3 s of Z (FB_B fold at
+  addr 0xFFA5 = 0-0x5B: 132,300 reads, hw range [0x3D7D4,0x3EB33]; PLUS the third
+  fold agent C found: FB_A-right at 0xFFDF = 0x5C-0x7D: 66,150 reads) — 68,648 of
+  them returning non-zero VAB data; non-zero runs: 14 in 3 s, median 77.8 ms at
+  EXACTLY 224.9 ms intervals. HEAD → 0 bad. (Independently reproduces agent C's
+  198,450.)
+- Task 2 PASS (strong, not vacuous): at HEAD the benign (IIR_DEST_B=0,-1) read DOES
+  return below-base garbage (61,700/220,500 non-zero, max 32735) — but patching it to
+  return 20000 for all 220,500 calls yields PCM BIT-IDENTICAL output (0/441,000
+  samples differ). Data-flow proof completed: the only carrier (IIR_B) is written at
+  offset 0; its trail is overwritten by IIR_A (offset 4952 = -8 mod the 4960-halfword
+  sweep) 8 steps before any ACC tap could read it, so every output-feeding tap reads
+  only IIR_A/MDA/MDB values.
+- Task 3 PASS: positive control — old preset on Z: 45 groups, median burst 93 ms,
+  median interval 232.2 ms, autocorr@232ms 0.85 (the reported bug, reproduced);
+  HEAD Z: ZERO hot frames in 10 s; HEAD B2: 6 groups, intervals 371-1486 ms,
+  autocorr ~-0.03 (irregular musical transients only).
+- Task 4 PASS: sweep = 0x1360 halfwords = 4960/22050 Hz = 224.94 ms; REV_WORKAREA_SIZE
+  [1]=0x4D8 (8-byte units) = 0x26C0 bytes = 0x1360 halfwords = canonical Room size.
+- Task 5 PASS: spu.js vs sh_spu.c address math line-by-line identical (MASK, bit-18
+  sign test, <<2, *2, -1 fold, s16 LE, resampler quirks incl. the src[19] middle
+  term, current-address increment/reset, setReverbWorkAreaBase). No divergence.
+
+SESSION 10 CLOSED: hiss root-caused (our session-6 transcription slip of the reverb
+preset), fixed with four-source verification (nocash, ipatix, FFT decomp, the game's
+own LIVE table), goldens regenerated, three audit agents green (A accuracy / B
+mechanism / C tests), full battery green, pushed (c4fe02a + 3a79696 + this entry).
+HW output remains 100% byte-identical to the game-code reference — and the reference
+itself is now hardware-accurate where it previously shared our wrong preset.
