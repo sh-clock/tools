@@ -3102,3 +3102,47 @@ own LIVE table), goldens regenerated, three audit agents green (A accuracy / B
 mechanism / C tests), full battery green, pushed (c4fe02a + 3a79696 + this entry).
 HW output remains 100% byte-identical to the game-code reference — and the reference
 itself is now hardware-accurate where it previously shared our wrong preset.
+
+## SESSION 11 (2026-12-26) — CAMTRACK RE-SYNC: the deployed editor carried to PoC main v1.4.16 (the W149/W153-B/W16X-A/W154/W179 law family)
+
+THE BUG (verified by the audit fleet before shipping): the deployed camtrack.html was moved
+here on 2026-12-20 (commit 010355155, "unmodified, 2.45 MB self-contained v13" = PoC
+@8208863e24, md5 9e1a88c1fd6098d8239206d690fe59da) and NEVER re-synced. PoC main's editor
+has since taken ~30 commits (215 diff hunks / 1,448 lines), including BEHAVIORAL laws the
+deployed copy lacks ENTIRELY (signature counts deployed -> main):
+- W153-B the XA stop-fade four-state machine (FadeOut -> Mute -> PauseDisc -> Cleanup,
+  sd_call.c:1088-1142): sh1xXaStop 0 -> 27 refs
+- W149 the Sd_XaAudioPlay BGM duck (24/40 for the line's life, sd_call.c:861-866): 0 -> 10
+- W16X-A the SH1X-AMBIENT schema recognition (the `embed` observable): 0 -> present —
+  the four-player contract's own words: "recognised by ALL players — the four-player set:
+  the PoC C, this camtrack editor, the wallpaper twin, the lively twin"
+- W154 the s16-truncated billboard light delta (dv &= 0xFFFF; the GTE V0 s16 lane,
+  gpu.h:399-409): 0 -> present
+- W122/W106 the bed-gain carry (volumeMin base term + per-row volume): 0 -> present
+- W117 the second Q7 multiplication in sh1xXaVolumeGain ((volXa*127)>>7): 0 -> present
+- SH1_AUDIO_MAX_XA 64 -> 640; the raw-payload sector-alignment reject (xa_raw_decode,
+  sh1_audio.c:3050/:3151); W179 the DMS import rate default 1 -> 10 fr/s
+  (camtrack.html:19753 — the deployed cutscene previews ran 10x SLOW); W134-A/B the BGM
+  loop-body laws.
+The live Pages site served exactly the stale copy (HTTP 200, 2,454,988 B, md5 9e1a88c1...,
+APP_VERSION 1.4.14).
+
+THE FIX: camtrack.html replaced byte-identically with PoC main's tools/camtrack.html
+(APP_VERSION 1.4.16, md5 733d8cd37a43e3d05243a5d96522ac0d, 2,487,842 B).
+
+SAFETY (all verified, zero local edits lost):
+- the deployed copy was byte-identical to PoC@8208863e24's tools/camtrack.html (fetched +
+  md5-compared; the one and only commit ever touching camtrack.html here is the move);
+- no hash pinning anywhere in this repo; kdt-player tests target KDT/SND/goldens only;
+- self-contained preserved (the same inline three.js importmap + base64 data-URL module
+  mechanism, fetch( count 0, external src/import 0);
+- pages.yml deploys the repo root on push to main — merging this publishes v1.4.16.
+
+THE GATE: PoC main's tools/tests/camtrack_xa_stopfade_harness.mjs (runs without corpus
+GLBs) against the NEW copy: 40/40 PASS (the stop-fade machine's verbatim walk laws, the
+K_X freeze gate, the pool-reset collapse, the generation guard — sd_call.c:1088-1142).
+
+THE COMMANDMENTS (agents.md, embedded): PRIORITIZE ACCURACY ABOVE ALL ELSE; TEST ALL WORK
+PRIOR TO SHIPPING; NO FALSE POSITIVES; ONE PR PER ISSUE; CITE THE DECOMP LINES; NEVER FORCE
+PUSH; ACCURACY OVER MODERNITY; VERBATIM-GROUNDED FIXES; COORDINATE VIA WORKLOG.MD; RESPOND
+IN ENGLISH ONLY.
