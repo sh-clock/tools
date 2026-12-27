@@ -3102,3 +3102,35 @@ own LIVE table), goldens regenerated, three audit agents green (A accuracy / B
 mechanism / C tests), full battery green, pushed (c4fe02a + 3a79696 + this entry).
 HW output remains 100% byte-identical to the game-code reference — and the reference
 itself is now hardware-accurate where it previously shared our wrong preset.
+
+## SESSION W197 RECORD (2026-12-28) — THE CAMTRACK RE-SYNC TO PoC main 147c4ea1 (v1.4.17), PR #2, THE STALE DRAFT #1 SUPERSEDED
+
+THE MANDATE (the AutomatedCodeAuditor cron order, Job 587966): the camtrack
+leg of the four-program sync. The deployed camtrack.html (md5 9e1a88c1, the
+2026-12-21 move, "unmodified") is PoC@8208863e24 (v1.4.14, the W130 GTE
+fixed-point law) — 3 versions / 257 hunks / 1142 diff lines behind PoC main.
+
+THE MISSING LAWS (v1.4.15-v1.4.17):
+- v1.4.15 (W153-B): THE XA STOP-FADE LAW — the JS twin of the C's W153-A stop
+  machine (PoC PR #734; decomp sd_call.c:1088-1142): the STOP of a voice line
+  runs the engine's release-phase fade instead of the hard cut.
+- v1.4.16 (W16X-A): THE SH1X-AMBIENT SCHEMA RECOGNITION — the ripper's new
+  ambient-embed identity marker (audio.format "SH1X-AMBIENT" beside the
+  historical w95-audio-1; both stay).
+- v1.4.17 (W183-AUD2): THE AMBIENT PROGRAM EMBED PARSE — the FULL
+  audio.ambient sub-block (schema w183-ambient-1): programs[]/vags[] rows
+  parsed + verified, the C's ambient_embed_parse twin (sh1_audio.c:843-908).
+Plus the W154 s16 wrap at the light-anchor delta, the W179 rate law, the
+decomp cite re-points.
+
+THE SYNC (PR #2): byte-copy of PoC main 147c4ea1's tools/camtrack.html — the
+deployed copy has NO repo-specific adaptations (md5-proven unmodified from
+PoC@8208863e24). SUPERSEDES the stale draft #1 (synced to v1.4.16; PoC moved
+to v1.4.17 after it was cut — close it as superseded).
+
+PROOFS: byte-identical to PoC main (md5); all 5 script blocks parse clean
+under node --check (rc=0 x5); the headless-browser smoke test boots ZERO page
+errors + ZERO console errors with the full UI initialized (1 canvas, 52
+buttons, a real rendered interface).
+
+**THE COMMANDMENTS (embedded): PRIORITIZE ACCURACY ABOVE ALL ELSE; TEST ALL WORK PRIOR TO SHIPPING; NO FALSE POSITIVES; ONE PR PER ISSUE; CITE THE DECOMP LINES; NEVER FORCE PUSH; ACCURACY OVER MODERNITY; VERBATIM-GROUNDED FIXES; COORDINATE VIA WORKLOG.MD; RE-FETCH origin/main BEFORE OPENING ANY PR; ENGLISH ONLY.**
